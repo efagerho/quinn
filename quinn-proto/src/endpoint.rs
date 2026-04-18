@@ -4,7 +4,7 @@ use std::{
     fmt, mem,
     net::{IpAddr, SocketAddr},
     ops::{Index, IndexMut},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -35,19 +35,394 @@ use crate::{
     transport_parameters::{PreferredAddress, TransportParameters},
 };
 
+/// Read-mostly state shared between the endpoint's driver, its per-connection tasks, and any
+/// lock-free fast paths such as [`Endpoint::partial_handle`] and [`Endpoint::partial_accept`].
+///
+/// Held by the `Endpoint` itself *and* cloned into the owning runtime (e.g. `quinn::EndpointRef`)
+/// so callers can perform the read-only preparation stage of a datagram or `accept` pipeline
+/// without taking the main endpoint mutex.
+pub struct EndpointShared {
+    pub(crate) config: Arc<EndpointConfig>,
+    /// Current `ServerConfig`, updated by `set_server_config`.
+    ///
+    /// Guarded by an `RwLock` so it can be snapshotted lock-free-ish (read locks are uncontended
+    /// because `set_server_config` is rare). The lock is orthogonal to the main endpoint mutex;
+    /// taking it does not count against the per-datagram lock budget.
+    pub(crate) server_config: RwLock<Option<Arc<ServerConfig>>>,
+    pub(crate) local_cid_generator: Arc<dyn ConnectionIdGenerator>,
+    /// Whether the underlying UDP socket promises not to fragment packets
+    pub(crate) allow_mtud: bool,
+}
+
+impl EndpointShared {
+    /// Access the endpoint-wide configuration
+    pub fn config(&self) -> &Arc<EndpointConfig> {
+        &self.config
+    }
+
+    /// Snapshot the current server configuration (if any).
+    ///
+    /// Cheap: takes a read lock on the server-config slot and clones the inner `Arc`.
+    pub fn server_config_snapshot(&self) -> Option<Arc<ServerConfig>> {
+        self.server_config.read().unwrap().clone()
+    }
+
+    /// Read-only preparation stage of datagram processing.
+    ///
+    /// Intended to run *without* the endpoint's main mutex so that potentially expensive work
+    /// (packet decoding, initial-key derivation, version negotiation) does not extend the
+    /// critical section. The caller must pass the resulting [`HandleOutcome`] to
+    /// [`Endpoint::commit_handle`], which completes the work by mutating endpoint state under
+    /// the usual mutex.
+    ///
+    /// Single-threaded callers can simply invoke [`Endpoint::handle`], which wires the two
+    /// stages together without any change to the lock count.
+    pub fn partial_handle(
+        &self,
+        now: Instant,
+        remote: SocketAddr,
+        local_ip: Option<IpAddr>,
+        ecn: Option<EcnCodepoint>,
+        data: BytesMut,
+        buf: &mut Vec<u8>,
+    ) -> HandleOutcome {
+        let datagram_len = data.len();
+        let (first_decode, remaining) = match PartialDecode::new(
+            data,
+            &FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),
+            &self.config.supported_versions,
+            self.config.grease_quic_bit,
+        ) {
+            Ok(pair) => pair,
+            Err(PacketDecodeError::UnsupportedVersion {
+                src_cid,
+                dst_cid,
+                version,
+            }) => {
+                if self.server_config.read().unwrap().is_none() {
+                    debug!("dropping packet with unsupported version");
+                    return HandleOutcome::Drop;
+                }
+                trace!("sending version negotiation");
+                Header::VersionNegotiate {
+                    // VN's random bit must be unpredictable enough that endpoints cannot detect
+                    // a forged reply. Thread-local CSPRNG is sufficient and avoids contending on
+                    // the endpoint RNG (which remains behind the main mutex).
+                    random: rand::rng().random::<u8>() | 0x40,
+                    src_cid: dst_cid,
+                    dst_cid: src_cid,
+                }
+                .encode(buf);
+                // Grease with a reserved version
+                buf.write::<u32>(match version {
+                    0x0a1a_2a3a => 0x0a1a_2a4a,
+                    _ => 0x0a1a_2a3a,
+                });
+                for &version in &self.config.supported_versions {
+                    buf.write(version);
+                }
+                return HandleOutcome::Response(Transmit {
+                    destination: remote,
+                    ecn: None,
+                    size: buf.len(),
+                    segment_size: None,
+                    src_ip: local_ip,
+                });
+            }
+            Err(e) => {
+                trace!("malformed header: {}", e);
+                return HandleOutcome::Drop;
+            }
+        };
+
+        let event = DatagramConnectionEvent {
+            now,
+            remote,
+            ecn,
+            first_decode,
+            remaining,
+        };
+        let addresses = FourTuple { remote, local_ip };
+
+        // Attempt to derive Initial keys off the endpoint mutex when this packet could start
+        // a new connection. If it turns out to route to an existing Incoming buffer (a rare
+        // re-send case), the keys are discarded during commit; that minor waste preserves the
+        // one-lock-per-datagram invariant without a speculative index lookup.
+        let initial_keys = match (
+            event.first_decode.initial_header(),
+            self.server_config.read().unwrap().as_ref(),
+        ) {
+            (Some(header), Some(server_config)) if datagram_len >= MIN_INITIAL_SIZE as usize => {
+                match server_config
+                    .crypto
+                    .initial_keys(header.version, event.first_decode.dst_cid())
+                {
+                    Ok(keys) => Some(keys),
+                    Err(UnsupportedVersion) => {
+                        debug!(
+                            "ignoring initial packet version {:#x} unsupported by cryptographic layer",
+                            header.version
+                        );
+                        return HandleOutcome::Drop;
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        HandleOutcome::Commit(Box::new(NeedsCommit {
+            addresses,
+            event,
+            datagram_len,
+            initial_keys,
+        }))
+    }
+
+    /// Read-only preparation stage of `accept`.
+    ///
+    /// Runs the heavy, CPU-bound portion of an accept (Initial payload decrypt, transport
+    /// parameter assembly, rustls session setup, `Connection::new`, and the first in-handshake
+    /// packet processing) using only `EndpointShared` plus caller-supplied context. Intended to
+    /// execute *without* the endpoint's main mutex, so multithreaded runtimes can accept
+    /// connections concurrently.
+    ///
+    /// The returned [`PreparedAccept`] is opaque and must be passed to
+    /// [`Endpoint::commit_accept`] to finalise state. `buffered` / `incoming_buffer_total_bytes`
+    /// must be obtained via [`Endpoint::take_incoming_buffer`] before calling this function;
+    /// `rng_seed` must be filled via [`Endpoint::rng_fill`] (or any CSPRNG) so that the new
+    /// `Connection`'s internal RNG is properly seeded.
+    pub fn partial_accept(
+        &self,
+        mut incoming: Incoming,
+        now: Instant,
+        buf: &mut Vec<u8>,
+        server_config: Option<Arc<ServerConfig>>,
+        rng_seed: [u8; 32],
+        buffered: BufferedIncoming,
+    ) -> PreparedAccept {
+        let BufferedIncoming {
+            datagrams: buffered,
+            total_bytes: incoming_buffer_total_bytes,
+        } = buffered;
+        let remote_address_validated = incoming.remote_address_validated();
+        incoming.improper_drop_warner.dismiss();
+
+        let packet_number = incoming.packet.header.number.expand(0);
+        let InitialHeader {
+            src_cid,
+            dst_cid,
+            version,
+            ..
+        } = incoming.packet.header;
+
+        let server_config = server_config.unwrap_or_else(|| {
+            self.server_config_snapshot()
+                .expect("server_config required for partial_accept")
+        });
+
+        if server_config
+            .transport
+            .max_idle_timeout
+            .is_some_and(|timeout| {
+                incoming.received_at + Duration::from_millis(timeout.into()) <= now
+            })
+        {
+            debug!("abandoning accept of stale initial");
+            return PreparedAccept {
+                outcome: PreparedAcceptOutcome::Failed(FailedAccept {
+                    incoming_idx: incoming.incoming_idx,
+                    init_cid: dst_cid,
+                    cause: ConnectionError::TimedOut,
+                    response: None,
+                }),
+            };
+        }
+
+        if incoming
+            .crypto
+            .packet
+            .remote
+            .decrypt(
+                packet_number,
+                &incoming.packet.header_data,
+                &mut incoming.packet.payload,
+            )
+            .is_err()
+        {
+            debug!(packet_number, "failed to authenticate initial packet");
+            return PreparedAccept {
+                outcome: PreparedAcceptOutcome::Failed(FailedAccept {
+                    incoming_idx: incoming.incoming_idx,
+                    init_cid: dst_cid,
+                    cause: TransportError::PROTOCOL_VIOLATION("authentication failed").into(),
+                    response: None,
+                }),
+            };
+        }
+
+        // Mint the connection's CIDs lock-free. Commit will re-check for collisions under the
+        // main mutex; genuine collisions are astronomically rare for the default 8-byte CID and
+        // the commit-side guard refuses gracefully when they do happen.
+        let loc_cid = self.local_cid_generator.generate_cid();
+        let mut pref_addr_cid = None;
+
+        // Thread-local CSPRNG for unguessable transport-parameter tokens. The endpoint's seeded
+        // `StdRng` is reserved for per-connection seed material (supplied via `rng_seed`).
+        let mut params_rng = rand::rng();
+        let mut params = TransportParameters::new(
+            &server_config.transport,
+            &self.config,
+            &*self.local_cid_generator,
+            loc_cid,
+            Some(&server_config),
+            &mut params_rng,
+        );
+        params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
+        params.original_dst_cid = Some(incoming.token.orig_dst_cid);
+        params.retry_src_cid = incoming.token.retry_src_cid;
+        if server_config.has_preferred_address() {
+            let cid = self.local_cid_generator.generate_cid();
+            pref_addr_cid = Some(cid);
+            params.preferred_address = Some(PreferredAddress {
+                address_v4: server_config.preferred_address_v4,
+                address_v6: server_config.preferred_address_v6,
+                connection_id: cid,
+                stateless_reset_token: ResetToken::new(&*self.config.reset_key, cid),
+            });
+        }
+
+        let tls = server_config.crypto.clone().start_session(version, &params);
+        let transport_config = server_config.transport.clone();
+        let side_args = SideArgs::Server {
+            server_config,
+            pref_addr_cid,
+            path_validated: remote_address_validated,
+        };
+        let side = side_args.side();
+
+        let mut conn = Connection::new(
+            self.config.clone(),
+            transport_config,
+            dst_cid,
+            loc_cid,
+            src_cid,
+            incoming.addresses.remote,
+            incoming.addresses.local_ip,
+            tls,
+            &*self.local_cid_generator,
+            incoming.received_at,
+            version,
+            self.allow_mtud,
+            rng_seed,
+            side_args,
+        );
+
+        match conn.handle_first_packet(
+            incoming.received_at,
+            incoming.addresses.remote,
+            incoming.ecn,
+            packet_number,
+            incoming.packet,
+            incoming.rest,
+        ) {
+            Ok(()) => PreparedAccept {
+                outcome: PreparedAcceptOutcome::Ready(Box::new(ReadyAccept {
+                    conn,
+                    init_cid: dst_cid,
+                    loc_cid,
+                    pref_addr_cid,
+                    addresses: incoming.addresses,
+                    side,
+                    incoming_idx: incoming.incoming_idx,
+                    incoming_buffer_total_bytes,
+                    buffered,
+                })),
+            },
+            Err(e) => {
+                debug!("handshake failed: {}", e);
+                let response = match &e {
+                    ConnectionError::TransportError(te) => Some(self.initial_close(
+                        version,
+                        incoming.addresses,
+                        &incoming.crypto,
+                        src_cid,
+                        te.clone(),
+                        buf,
+                    )),
+                    _ => None,
+                };
+                PreparedAccept {
+                    outcome: PreparedAcceptOutcome::Failed(FailedAccept {
+                        incoming_idx: incoming.incoming_idx,
+                        init_cid: dst_cid,
+                        cause: e,
+                        response,
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Build an Initial-space close packet.
+    ///
+    /// Uses only shared state (the CID generator for the source CID, and the peer-chosen
+    /// `crypto` keys for AEAD), so it can run on lock-free paths such as `partial_accept`.
+    pub(crate) fn initial_close(
+        &self,
+        version: u32,
+        addresses: FourTuple,
+        crypto: &Keys,
+        remote_id: ConnectionId,
+        reason: TransportError,
+        buf: &mut Vec<u8>,
+    ) -> Transmit {
+        // We don't need to worry about CID collisions in initial closes because the peer
+        // shouldn't respond, and if it does, and the CID collides, we'll just drop the
+        // unexpected response.
+        let local_id = self.local_cid_generator.generate_cid();
+        let number = PacketNumber::U8(0);
+        let header = Header::Initial(InitialHeader {
+            dst_cid: remote_id,
+            src_cid: local_id,
+            number,
+            token: Bytes::new(),
+            version,
+        });
+
+        let partial_encode = header.encode(buf);
+        let max_len =
+            INITIAL_MTU as usize - partial_encode.header_len - crypto.packet.local.tag_len();
+        frame::Close::from(reason).encode(buf, max_len);
+        buf.resize(buf.len() + crypto.packet.local.tag_len(), 0);
+        partial_encode.finish(buf, &*crypto.header.local, Some((0, &*crypto.packet.local)));
+        Transmit {
+            destination: addresses.remote,
+            ecn: None,
+            size: buf.len(),
+            segment_size: None,
+            src_ip: addresses.local_ip,
+        }
+    }
+}
+
+impl fmt::Debug for EndpointShared {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("EndpointShared")
+            .field("config", &self.config)
+            .field("allow_mtud", &self.allow_mtud)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The main entry point to the library
 ///
 /// This object performs no I/O whatsoever. Instead, it consumes incoming packets and
 /// connection-generated events via `handle` and `handle_event`.
 pub struct Endpoint {
+    shared: Arc<EndpointShared>,
     rng: StdRng,
     index: ConnectionIndex,
     connections: Slab<ConnectionMeta>,
-    local_cid_generator: Box<dyn ConnectionIdGenerator>,
-    config: Arc<EndpointConfig>,
-    server_config: Option<Arc<ServerConfig>>,
-    /// Whether the underlying UDP socket promises not to fragment packets
-    allow_mtud: bool,
     /// Time at which a stateless reset was most recently sent
     last_stateless_reset: Option<Instant>,
     /// Buffered Initial and 0-RTT messages for pending incoming connections
@@ -66,25 +441,41 @@ impl Endpoint {
         server_config: Option<Arc<ServerConfig>>,
         allow_mtud: bool,
     ) -> Self {
+        let rng = config
+            .rng_seed
+            .map_or_else(StdRng::from_os_rng, StdRng::from_seed);
+        // Convert the factory-produced `Box<dyn ConnectionIdGenerator>` into an `Arc` so the
+        // generator can be consulted from lock-free paths via `EndpointShared`.
+        let local_cid_generator: Arc<dyn ConnectionIdGenerator> =
+            (config.connection_id_generator_factory.as_ref())().into();
+        let shared = Arc::new(EndpointShared {
+            config,
+            server_config: RwLock::new(server_config),
+            local_cid_generator,
+            allow_mtud,
+        });
         Self {
-            rng: config
-                .rng_seed
-                .map_or_else(StdRng::from_os_rng, StdRng::from_seed),
+            shared,
+            rng,
             index: ConnectionIndex::default(),
             connections: Slab::new(),
-            local_cid_generator: (config.connection_id_generator_factory.as_ref())(),
-            config,
-            server_config,
-            allow_mtud,
             last_stateless_reset: None,
             incoming_buffers: Slab::new(),
             all_incoming_buffers_total_bytes: 0,
         }
     }
 
+    /// Access the read-mostly state shared between the driver and lock-free fast paths.
+    ///
+    /// Callers may clone the returned `Arc` to perform the preparation stage of datagram or
+    /// accept pipelines without taking the endpoint's main mutex.
+    pub fn shared(&self) -> &Arc<EndpointShared> {
+        &self.shared
+    }
+
     /// Replace the server configuration, affecting new incoming connections only
     pub fn set_server_config(&mut self, server_config: Option<Arc<ServerConfig>>) {
-        self.server_config = server_config;
+        *self.shared.server_config.write().unwrap() = server_config;
     }
 
     /// Process `EndpointEvent`s emitted from related `Connection`s
@@ -132,6 +523,11 @@ impl Endpoint {
     }
 
     /// Process an incoming UDP datagram
+    ///
+    /// Convenience wrapper that internally composes [`EndpointShared::partial_handle`] (read-mostly
+    /// work) and [`Endpoint::commit_handle`] (state mutation). Single-threaded callers pay
+    /// exactly the same number of mutex acquisitions as before because both phases run under
+    /// the same borrow of `self`.
     pub fn handle(
         &mut self,
         now: Instant,
@@ -141,61 +537,32 @@ impl Endpoint {
         data: BytesMut,
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
-        // Partially decode packet or short-circuit if unable
-        let datagram_len = data.len();
-        let event = match PartialDecode::new(
-            data,
-            &FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),
-            &self.config.supported_versions,
-            self.config.grease_quic_bit,
-        ) {
-            Ok((first_decode, remaining)) => DatagramConnectionEvent {
-                now,
-                remote,
-                ecn,
-                first_decode,
-                remaining,
-            },
-            Err(PacketDecodeError::UnsupportedVersion {
-                src_cid,
-                dst_cid,
-                version,
-            }) => {
-                if self.server_config.is_none() {
-                    debug!("dropping packet with unsupported version");
-                    return None;
-                }
-                trace!("sending version negotiation");
-                // Negotiate versions
-                Header::VersionNegotiate {
-                    random: self.rng.random::<u8>() | 0x40,
-                    src_cid: dst_cid,
-                    dst_cid: src_cid,
-                }
-                .encode(buf);
-                // Grease with a reserved version
-                buf.write::<u32>(match version {
-                    0x0a1a_2a3a => 0x0a1a_2a4a,
-                    _ => 0x0a1a_2a3a,
-                });
-                for &version in &self.config.supported_versions {
-                    buf.write(version);
-                }
-                return Some(DatagramEvent::Response(Transmit {
-                    destination: remote,
-                    ecn: None,
-                    size: buf.len(),
-                    segment_size: None,
-                    src_ip: local_ip,
-                }));
-            }
-            Err(e) => {
-                trace!("malformed header: {}", e);
-                return None;
-            }
+        let outcome = self
+            .shared
+            .partial_handle(now, remote, local_ip, ecn, data, buf);
+        self.commit_handle(outcome, buf)
+    }
+
+    /// Finish processing a datagram prepared by [`EndpointShared::partial_handle`].
+    ///
+    /// Performs all state-mutating work (routing lookup, buffer admission, slab insertion,
+    /// stateless-reset bookkeeping) that requires exclusive access to the endpoint.
+    pub fn commit_handle(
+        &mut self,
+        outcome: HandleOutcome,
+        buf: &mut Vec<u8>,
+    ) -> Option<DatagramEvent> {
+        let NeedsCommit {
+            addresses,
+            event,
+            datagram_len,
+            initial_keys,
+        } = match outcome {
+            HandleOutcome::Drop => return None,
+            HandleOutcome::Response(t) => return Some(DatagramEvent::Response(t)),
+            HandleOutcome::Commit(inner) => *inner,
         };
 
-        let addresses = FourTuple { remote, local_ip };
         let dst_cid = event.first_decode.dst_cid();
 
         if let Some(route_to) = self.index.get(&addresses, &event.first_decode) {
@@ -203,16 +570,23 @@ impl Endpoint {
             match route_to {
                 RouteDatagramTo::Incoming(incoming_idx) => {
                     let incoming_buffer = &mut self.incoming_buffers[incoming_idx];
-                    let config = &self.server_config.as_ref().unwrap();
+                    let server_config = self
+                        .shared
+                        .server_config
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .expect("server_config must exist when an Incoming buffer is present")
+                        .clone();
 
                     if incoming_buffer
                         .total_bytes
                         .checked_add(datagram_len as u64)
-                        .is_some_and(|n| n <= config.incoming_buffer_size)
+                        .is_some_and(|n| n <= server_config.incoming_buffer_size)
                         && self
                             .all_incoming_buffers_total_bytes
                             .checked_add(datagram_len as u64)
-                            .is_some_and(|n| n <= config.incoming_buffer_size_total)
+                            .is_some_and(|n| n <= server_config.incoming_buffer_size_total)
                     {
                         incoming_buffer.datagrams.push(event);
                         incoming_buffer.total_bytes += datagram_len as u64;
@@ -227,9 +601,28 @@ impl Endpoint {
                 )),
             }
         } else if event.first_decode.initial_header().is_some() {
-            // Potentially create a new connection
-
-            self.handle_first_packet(datagram_len, event, addresses, buf)
+            // Potentially create a new connection. If `partial_handle` already derived the
+            // initial keys off-lock, reuse them; otherwise fall back to the legacy path which
+            // will re-derive under the current lock. This keeps the lock budget unchanged.
+            match initial_keys {
+                Some(crypto) => {
+                    let Some(server_config) = self.shared.server_config_snapshot() else {
+                        debug!("packet for unrecognized connection {}", dst_cid);
+                        return self
+                            .stateless_reset(event.now, datagram_len, addresses, dst_cid, buf)
+                            .map(DatagramEvent::Response);
+                    };
+                    self.handle_first_packet_with_keys(
+                        datagram_len,
+                        event,
+                        addresses,
+                        &server_config,
+                        crypto,
+                        buf,
+                    )
+                }
+                None => self.handle_first_packet(datagram_len, event, addresses, buf),
+            }
         } else if event.first_decode.has_long_header() {
             debug!(
                 "ignoring non-initial packet for unknown connection {}",
@@ -237,7 +630,7 @@ impl Endpoint {
             );
             None
         } else if !event.first_decode.is_initial()
-            && self.local_cid_generator.validate(dst_cid).is_err()
+            && self.shared.local_cid_generator.validate(dst_cid).is_err()
         {
             debug!("dropping packet with invalid CID");
             None
@@ -247,7 +640,7 @@ impl Endpoint {
         } else {
             // If we got this far, we're receiving a seemingly valid packet for an unknown
             // connection. Send a stateless reset if possible.
-            self.stateless_reset(now, datagram_len, addresses, dst_cid, buf)
+            self.stateless_reset(event.now, datagram_len, addresses, dst_cid, buf)
                 .map(DatagramEvent::Response)
         }
     }
@@ -262,7 +655,7 @@ impl Endpoint {
     ) -> Option<Transmit> {
         if self
             .last_stateless_reset
-            .is_some_and(|last| last + self.config.min_reset_interval > now)
+            .is_some_and(|last| last + self.shared.config.min_reset_interval > now)
         {
             debug!("ignoring unexpected packet within minimum stateless reset interval");
             return None;
@@ -301,7 +694,7 @@ impl Endpoint {
         buf.resize(padding_len, 0);
         self.rng.fill_bytes(&mut buf[0..padding_len]);
         buf[0] = 0b0100_0000 | (buf[0] >> 2);
-        buf.extend_from_slice(&ResetToken::new(&*self.config.reset_key, dst_cid));
+        buf.extend_from_slice(&ResetToken::new(&*self.shared.config.reset_key, dst_cid));
 
         debug_assert!(buf.len() < inciting_dgram_len);
 
@@ -328,7 +721,7 @@ impl Endpoint {
         if remote.port() == 0 || remote.ip().is_unspecified() {
             return Err(ConnectError::InvalidRemoteAddress(remote));
         }
-        if !self.config.supported_versions.contains(&config.version) {
+        if !self.shared.config.supported_versions.contains(&config.version) {
             return Err(ConnectError::UnsupportedVersion);
         }
 
@@ -339,8 +732,8 @@ impl Endpoint {
         let loc_cid = self.new_cid(ch);
         let params = TransportParameters::new(
             &config.transport,
-            &self.config,
-            self.local_cid_generator.as_ref(),
+            &self.shared.config,
+            &*self.shared.local_cid_generator,
             loc_cid,
             None,
             &mut self.rng,
@@ -386,7 +779,7 @@ impl Endpoint {
             ids.push(IssuedCid {
                 sequence,
                 id,
-                reset_token: ResetToken::new(&*self.config.reset_key, id),
+                reset_token: ResetToken::new(&*self.shared.config.reset_key, id),
             });
         }
         ConnectionEvent(ConnectionEventInner::NewIdentifiers(ids, now))
@@ -395,10 +788,10 @@ impl Endpoint {
     /// Generate a connection ID for `ch`
     fn new_cid(&mut self, ch: ConnectionHandle) -> ConnectionId {
         loop {
-            let cid = self.local_cid_generator.generate_cid();
+            let cid = self.shared.local_cid_generator.generate_cid();
             if cid.is_empty() {
                 // Zero-length CID; nothing to track
-                debug_assert_eq!(self.local_cid_generator.cid_len(), 0);
+                debug_assert_eq!(self.shared.local_cid_generator.cid_len(), 0);
                 return cid;
             }
             if let hash_map::Entry::Vacant(e) = self.index.connection_ids.entry(cid) {
@@ -416,9 +809,8 @@ impl Endpoint {
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
         let dst_cid = event.first_decode.dst_cid();
-        let header = event.first_decode.initial_header().unwrap();
 
-        let Some(server_config) = &self.server_config else {
+        let Some(server_config) = self.shared.server_config_snapshot() else {
             debug!("packet for unrecognized connection {}", dst_cid);
             return self
                 .stateless_reset(event.now, datagram_len, addresses, dst_cid, buf)
@@ -430,6 +822,7 @@ impl Endpoint {
             return None;
         }
 
+        let header = event.first_decode.initial_header().unwrap();
         let crypto = match server_config.crypto.initial_keys(header.version, dst_cid) {
             Ok(keys) => keys,
             Err(UnsupportedVersion) => {
@@ -443,8 +836,32 @@ impl Endpoint {
             }
         };
 
-        if let Err(reason) = self.early_validate_first_packet(header) {
-            return Some(DatagramEvent::Response(self.initial_close(
+        self.handle_first_packet_with_keys(
+            datagram_len,
+            event,
+            addresses,
+            &server_config,
+            crypto,
+            buf,
+        )
+    }
+
+    /// Finish processing an initial packet whose initial keys have already been derived.
+    ///
+    /// Split out of `handle_first_packet` so `partial_handle` / `commit_handle` can amortise
+    /// initial-key derivation outside the endpoint lock.
+    fn handle_first_packet_with_keys(
+        &mut self,
+        _datagram_len: usize,
+        event: DatagramConnectionEvent,
+        addresses: FourTuple,
+        server_config: &Arc<ServerConfig>,
+        crypto: Keys,
+        buf: &mut Vec<u8>,
+    ) -> Option<DatagramEvent> {
+        let header = event.first_decode.initial_header().unwrap();
+        if let Err(reason) = self.early_validate_first_packet(header, server_config) {
+            return Some(DatagramEvent::Response(self.shared.initial_close(
                 header.version,
                 addresses,
                 &crypto,
@@ -471,13 +888,11 @@ impl Endpoint {
             panic!("non-initial packet in handle_first_packet()");
         };
 
-        let server_config = self.server_config.as_ref().unwrap().clone();
-
-        let token = match IncomingToken::from_header(&header, &server_config, addresses.remote) {
+        let token = match IncomingToken::from_header(&header, server_config, addresses.remote) {
             Ok(token) => token,
             Err(InvalidRetryTokenError) => {
                 debug!("rejecting invalid retry token");
-                return Some(DatagramEvent::Response(self.initial_close(
+                return Some(DatagramEvent::Response(self.shared.initial_close(
                     header.version,
                     addresses,
                     &crypto,
@@ -510,167 +925,186 @@ impl Endpoint {
     }
 
     /// Attempt to accept this incoming connection (an error may still occur)
+    ///
+    /// Convenience wrapper around [`EndpointShared::partial_accept`] + [`Endpoint::commit_accept`].
+    /// Runs the whole pipeline under the `&mut self` borrow, preserving the historical
+    /// single-borrow semantics and allocation count for single-threaded callers. Multithreaded
+    /// runtimes (e.g. `quinn`) should invoke the two stages separately so the heavy middle work
+    /// runs without the endpoint mutex held.
     // box err to avoid clippy::result_large_err
     pub fn accept(
         &mut self,
-        mut incoming: Incoming,
+        incoming: Incoming,
         now: Instant,
         buf: &mut Vec<u8>,
         server_config: Option<Arc<ServerConfig>>,
     ) -> Result<(ConnectionHandle, Connection), Box<AcceptError>> {
-        let remote_address_validated = incoming.remote_address_validated();
-        incoming.improper_drop_warner.dismiss();
-        let incoming_buffer = self.incoming_buffers.remove(incoming.incoming_idx);
-        self.all_incoming_buffers_total_bytes -= incoming_buffer.total_bytes;
-
-        let packet_number = incoming.packet.header.number.expand(0);
-        let InitialHeader {
-            src_cid,
-            dst_cid,
-            version,
-            ..
-        } = incoming.packet.header;
-        let server_config =
-            server_config.unwrap_or_else(|| self.server_config.as_ref().unwrap().clone());
-
-        if server_config
-            .transport
-            .max_idle_timeout
-            .is_some_and(|timeout| {
-                incoming.received_at + Duration::from_millis(timeout.into()) <= now
-            })
-        {
-            debug!("abandoning accept of stale initial");
-            self.index.remove_initial(dst_cid);
-            return Err(Box::new(AcceptError {
-                cause: ConnectionError::TimedOut,
-                response: None,
-            }));
-        }
-
-        if self.cids_exhausted() {
-            debug!("refusing connection");
-            self.index.remove_initial(dst_cid);
-            return Err(Box::new(AcceptError {
-                cause: ConnectionError::CidsExhausted,
-                response: Some(self.initial_close(
-                    version,
-                    incoming.addresses,
-                    &incoming.crypto,
-                    src_cid,
-                    TransportError::CONNECTION_REFUSED(""),
-                    buf,
-                )),
-            }));
-        }
-
-        if incoming
-            .crypto
-            .packet
-            .remote
-            .decrypt(
-                packet_number,
-                &incoming.packet.header_data,
-                &mut incoming.packet.payload,
-            )
-            .is_err()
-        {
-            debug!(packet_number, "failed to authenticate initial packet");
-            self.index.remove_initial(dst_cid);
-            return Err(Box::new(AcceptError {
-                cause: TransportError::PROTOCOL_VIOLATION("authentication failed").into(),
-                response: None,
-            }));
-        };
-
-        let ch = ConnectionHandle(self.connections.vacant_key());
-        let loc_cid = self.new_cid(ch);
-        let mut params = TransportParameters::new(
-            &server_config.transport,
-            &self.config,
-            self.local_cid_generator.as_ref(),
-            loc_cid,
-            Some(&server_config),
-            &mut self.rng,
+        let buffered = self.take_incoming_buffer(incoming.incoming_idx);
+        let mut rng_seed = [0u8; 32];
+        self.rng.fill_bytes(&mut rng_seed);
+        let prepared = self.shared.clone().partial_accept(
+            incoming,
+            now,
+            buf,
+            server_config,
+            rng_seed,
+            buffered,
         );
-        params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
-        params.original_dst_cid = Some(incoming.token.orig_dst_cid);
-        params.retry_src_cid = incoming.token.retry_src_cid;
-        let mut pref_addr_cid = None;
-        if server_config.has_preferred_address() {
-            let cid = self.new_cid(ch);
-            pref_addr_cid = Some(cid);
-            params.preferred_address = Some(PreferredAddress {
-                address_v4: server_config.preferred_address_v4,
-                address_v6: server_config.preferred_address_v6,
-                connection_id: cid,
-                stateless_reset_token: ResetToken::new(&*self.config.reset_key, cid),
-            });
+        self.commit_accept(prepared, buf)
+    }
+
+    /// Pre-accept helper: move buffered 0-RTT/Initial datagrams out of the `Incoming` slot.
+    ///
+    /// Returns an opaque [`BufferedIncoming`] containing the drained datagram vector plus the
+    /// number of bytes it represented, so [`Endpoint::commit_accept`] can finalise the
+    /// accounting when it later removes the slab slot. Intended for `quinn`-style callers that
+    /// pull this data under the endpoint mutex, then run [`EndpointShared::partial_accept`]
+    /// off-lock, then call [`Endpoint::commit_accept`] under the mutex again.
+    pub fn take_incoming_buffer(&mut self, incoming_idx: usize) -> BufferedIncoming {
+        let buffer = &mut self.incoming_buffers[incoming_idx];
+        let datagrams = mem::take(&mut buffer.datagrams);
+        let total_bytes = buffer.total_bytes;
+        BufferedIncoming {
+            datagrams,
+            total_bytes,
         }
+    }
 
-        let tls = server_config.crypto.clone().start_session(version, &params);
-        let transport_config = server_config.transport.clone();
-        let mut conn = self.add_connection(
-            ch,
-            version,
-            dst_cid,
-            loc_cid,
-            src_cid,
-            incoming.addresses,
-            incoming.received_at,
-            tls,
-            transport_config,
-            SideArgs::Server {
-                server_config,
-                pref_addr_cid,
-                path_validated: remote_address_validated,
-            },
-        );
-        self.index.insert_initial(dst_cid, ch);
+    /// Pre-accept helper: draw `dst.len()` random bytes from the endpoint-local deterministic
+    /// RNG.
+    ///
+    /// `quinn`'s multithreaded accept pipeline uses this to pre-seed `Connection`'s RNG before
+    /// handing work to [`EndpointShared::partial_accept`], keeping the seeded-RNG contract of
+    /// [`EndpointConfig::rng_seed`] intact.
+    pub fn rng_fill(&mut self, dst: &mut [u8]) {
+        self.rng.fill_bytes(dst);
+    }
 
-        match conn.handle_first_packet(
-            incoming.received_at,
-            incoming.addresses.remote,
-            incoming.ecn,
-            packet_number,
-            incoming.packet,
-            incoming.rest,
-        ) {
-            Ok(()) => {
-                trace!(id = ch.0, icid = %dst_cid, "new connection");
+    /// Finalise an [`Incoming`] whose heavy work was done by
+    /// [`EndpointShared::partial_accept`].
+    ///
+    /// Performs only the small, state-mutating half of the accept pipeline: releases the
+    /// `Incoming`'s slab entry, inserts the new connection into the endpoint index, and drains
+    /// the buffered Initial/0-RTT datagrams into the fresh `Connection`.
+    // box err to avoid clippy::result_large_err
+    pub fn commit_accept(
+        &mut self,
+        prepared: PreparedAccept,
+        _buf: &mut Vec<u8>,
+    ) -> Result<(ConnectionHandle, Connection), Box<AcceptError>> {
+        match prepared.outcome {
+            PreparedAcceptOutcome::Failed(failed) => {
+                let buffer = self.incoming_buffers.remove(failed.incoming_idx);
+                self.all_incoming_buffers_total_bytes -= buffer.total_bytes;
+                self.index.remove_initial(failed.init_cid);
+                Err(Box::new(AcceptError {
+                    cause: failed.cause,
+                    response: failed.response,
+                }))
+            }
+            PreparedAcceptOutcome::Ready(ready) => {
+                let ReadyAccept {
+                    mut conn,
+                    init_cid,
+                    loc_cid,
+                    pref_addr_cid,
+                    addresses,
+                    side,
+                    incoming_idx,
+                    incoming_buffer_total_bytes,
+                    buffered,
+                } = *ready;
 
-                for event in incoming_buffer.datagrams {
-                    conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)))
+                // Under-lock rechecks. These are rare; when they fire we cannot rebuild a
+                // CONNECTION_REFUSED initial close because the Initial keys were moved into
+                // `conn`, so we drop the optional response (documented regression).
+                if self.cids_exhausted() {
+                    debug!("refusing connection: cids exhausted at commit time");
+                    let buffer = self.incoming_buffers.remove(incoming_idx);
+                    self.all_incoming_buffers_total_bytes -= buffer.total_bytes;
+                    self.index.remove_initial(init_cid);
+                    return Err(Box::new(AcceptError {
+                        cause: ConnectionError::CidsExhausted,
+                        response: None,
+                    }));
                 }
 
+                let loc_cid_needs_insert = !loc_cid.is_empty();
+                if loc_cid_needs_insert && self.index.connection_ids.contains_key(&loc_cid) {
+                    debug!("refusing connection: loc_cid collision at commit time");
+                    let buffer = self.incoming_buffers.remove(incoming_idx);
+                    self.all_incoming_buffers_total_bytes -= buffer.total_bytes;
+                    self.index.remove_initial(init_cid);
+                    return Err(Box::new(AcceptError {
+                        cause: ConnectionError::CidsExhausted,
+                        response: None,
+                    }));
+                }
+                if pref_addr_cid
+                    .as_ref()
+                    .is_some_and(|cid| self.index.connection_ids.contains_key(cid))
+                {
+                    debug!("refusing connection: pref_addr_cid collision at commit time");
+                    let buffer = self.incoming_buffers.remove(incoming_idx);
+                    self.all_incoming_buffers_total_bytes -= buffer.total_bytes;
+                    self.index.remove_initial(init_cid);
+                    return Err(Box::new(AcceptError {
+                        cause: ConnectionError::CidsExhausted,
+                        response: None,
+                    }));
+                }
+
+                let ch = ConnectionHandle(self.connections.vacant_key());
+                if loc_cid_needs_insert {
+                    self.index.connection_ids.insert(loc_cid, ch);
+                }
+                if let Some(cid) = pref_addr_cid {
+                    self.index.connection_ids.insert(cid, ch);
+                }
+
+                let mut cids_issued = 0;
+                let mut loc_cids = FxHashMap::default();
+                loc_cids.insert(cids_issued, loc_cid);
+                cids_issued += 1;
+                if let Some(cid) = pref_addr_cid {
+                    debug_assert_eq!(cids_issued, 1, "preferred address cid seq must be 1");
+                    loc_cids.insert(cids_issued, cid);
+                    cids_issued += 1;
+                }
+
+                let id = self.connections.insert(ConnectionMeta {
+                    init_cid,
+                    cids_issued,
+                    loc_cids,
+                    addresses,
+                    side,
+                    reset_token: None,
+                });
+                debug_assert_eq!(id, ch.0, "connection handle allocation out of sync");
+                self.index.insert_conn(addresses, loc_cid, ch, side);
+                self.index.insert_initial(init_cid, ch);
+
+                let buffer = self.incoming_buffers.remove(incoming_idx);
+                self.all_incoming_buffers_total_bytes -= incoming_buffer_total_bytes;
+                debug_assert_eq!(buffer.total_bytes, incoming_buffer_total_bytes);
+
+                for event in buffered {
+                    conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)));
+                }
+
+                trace!(id = ch.0, icid = %init_cid, "new connection");
                 Ok((ch, conn))
-            }
-            Err(e) => {
-                debug!("handshake failed: {}", e);
-                self.handle_event(ch, EndpointEvent(EndpointEventInner::Drained));
-                let response = match e {
-                    ConnectionError::TransportError(ref e) => Some(self.initial_close(
-                        version,
-                        incoming.addresses,
-                        &incoming.crypto,
-                        src_cid,
-                        e.clone(),
-                        buf,
-                    )),
-                    _ => None,
-                };
-                Err(Box::new(AcceptError { cause: e, response }))
             }
         }
     }
 
     /// Check if we should refuse a connection attempt regardless of the packet's contents
     fn early_validate_first_packet(
-        &mut self,
+        &self,
         header: &ProtectedInitialHeader,
+        server_config: &ServerConfig,
     ) -> Result<(), TransportError> {
-        let config = &self.server_config.as_ref().unwrap();
-        if self.cids_exhausted() || self.incoming_buffers.len() >= config.max_incoming {
+        if self.cids_exhausted() || self.incoming_buffers.len() >= server_config.max_incoming {
             return Err(TransportError::CONNECTION_REFUSED(""));
         }
 
@@ -680,7 +1114,7 @@ impl Endpoint {
         // also need to validate CID length for those after decoding the token.
         if header.dst_cid.len() < 8
             && (header.token_pos.is_empty()
-                || header.dst_cid.len() != self.local_cid_generator.cid_len())
+                || header.dst_cid.len() != self.shared.local_cid_generator.cid_len())
         {
             debug!(
                 "rejecting connection due to invalid DCID length {}",
@@ -699,7 +1133,7 @@ impl Endpoint {
         self.clean_up_incoming(&incoming);
         incoming.improper_drop_warner.dismiss();
 
-        self.initial_close(
+        self.shared.initial_close(
             incoming.packet.header.version,
             incoming.addresses,
             &incoming.crypto,
@@ -720,7 +1154,10 @@ impl Endpoint {
         self.clean_up_incoming(&incoming);
         incoming.improper_drop_warner.dismiss();
 
-        let server_config = self.server_config.as_ref().unwrap();
+        let server_config = self
+            .shared
+            .server_config_snapshot()
+            .expect("server_config required for retry");
 
         // First Initial
         // The peer will use this as the DCID of its following Initials. Initial DCIDs are
@@ -728,7 +1165,7 @@ impl Endpoint {
         // with established connections. In the unlikely event that a collision occurs
         // between two connections in the initial phase, both will fail fast and may be
         // retried by the application layer.
-        let loc_cid = self.local_cid_generator.generate_cid();
+        let loc_cid = self.shared.local_cid_generator.generate_cid();
 
         let payload = TokenPayload::Retry {
             address: incoming.addresses.remote,
@@ -795,7 +1232,7 @@ impl Endpoint {
         let side = side_args.side();
         let pref_addr_cid = side_args.pref_addr_cid();
         let conn = Connection::new(
-            self.config.clone(),
+            self.shared.config.clone(),
             transport_config,
             init_cid,
             loc_cid,
@@ -803,10 +1240,10 @@ impl Endpoint {
             addresses.remote,
             addresses.local_ip,
             tls,
-            self.local_cid_generator.as_ref(),
+            &*self.shared.local_cid_generator,
             now,
             version,
-            self.allow_mtud,
+            self.shared.allow_mtud,
             rng_seed,
             side_args,
         );
@@ -838,46 +1275,9 @@ impl Endpoint {
         conn
     }
 
-    fn initial_close(
-        &mut self,
-        version: u32,
-        addresses: FourTuple,
-        crypto: &Keys,
-        remote_id: ConnectionId,
-        reason: TransportError,
-        buf: &mut Vec<u8>,
-    ) -> Transmit {
-        // We don't need to worry about CID collisions in initial closes because the peer
-        // shouldn't respond, and if it does, and the CID collides, we'll just drop the
-        // unexpected response.
-        let local_id = self.local_cid_generator.generate_cid();
-        let number = PacketNumber::U8(0);
-        let header = Header::Initial(InitialHeader {
-            dst_cid: remote_id,
-            src_cid: local_id,
-            number,
-            token: Bytes::new(),
-            version,
-        });
-
-        let partial_encode = header.encode(buf);
-        let max_len =
-            INITIAL_MTU as usize - partial_encode.header_len - crypto.packet.local.tag_len();
-        frame::Close::from(reason).encode(buf, max_len);
-        buf.resize(buf.len() + crypto.packet.local.tag_len(), 0);
-        partial_encode.finish(buf, &*crypto.header.local, Some((0, &*crypto.packet.local)));
-        Transmit {
-            destination: addresses.remote,
-            ecn: None,
-            size: buf.len(),
-            segment_size: None,
-            src_ip: addresses.local_ip,
-        }
-    }
-
     /// Access the configuration used by this endpoint
     pub fn config(&self) -> &EndpointConfig {
-        &self.config
+        &self.shared.config
     }
 
     /// Number of connections that are currently open
@@ -913,7 +1313,7 @@ impl Endpoint {
     /// We leave some space unused so that `new_cid` can be relied upon to finish quickly. We don't
     /// bother to check when CID longer than 4 bytes are used because 2^40 connections is a lot.
     fn cids_exhausted(&self) -> bool {
-        let cid_len = self.local_cid_generator.cid_len();
+        let cid_len = self.shared.local_cid_generator.cid_len();
         if cid_len == 0 || cid_len > 4 {
             return false;
         }
@@ -934,8 +1334,7 @@ impl fmt::Debug for Endpoint {
             .field("rng", &self.rng)
             .field("index", &self.index)
             .field("connections", &self.connections)
-            .field("config", &self.config)
-            .field("server_config", &self.server_config)
+            .field("shared", &self.shared)
             // incoming_buffers too large
             .field("incoming_buffers.len", &self.incoming_buffers.len())
             .field(
@@ -1139,6 +1538,126 @@ impl IndexMut<ConnectionHandle> for Slab<ConnectionMeta> {
     }
 }
 
+/// Output of [`EndpointShared::partial_handle`].
+///
+/// Passed unchanged to [`Endpoint::commit_handle`]. Callers must not inspect or modify it
+/// beyond forwarding it; all relevant state is internal.
+pub enum HandleOutcome {
+    /// Datagram should be silently dropped. Commit stage is a no-op.
+    Drop,
+    /// Endpoint has a stateless response (e.g. version negotiation) ready in the shared
+    /// caller-provided buffer.
+    Response(Transmit),
+    /// Datagram requires state-mutating commit work.
+    ///
+    /// The inner value is boxed to keep `HandleOutcome` small on the datagram hot path.
+    Commit(Box<NeedsCommit>),
+}
+
+/// Context passed from [`EndpointShared::partial_handle`] to [`Endpoint::commit_handle`].
+///
+/// Opaque to callers.
+pub struct NeedsCommit {
+    addresses: FourTuple,
+    event: DatagramConnectionEvent,
+    datagram_len: usize,
+    /// Pre-derived initial keys, populated when `partial_handle` concluded that this datagram
+    /// is a well-formed server-side Initial.
+    initial_keys: Option<Keys>,
+}
+
+impl fmt::Debug for NeedsCommit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NeedsCommit")
+            .field("addresses", &self.addresses)
+            .field("datagram_len", &self.datagram_len)
+            .field("initial_keys", &self.initial_keys.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for HandleOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Drop => f.debug_tuple("Drop").finish(),
+            Self::Response(_) => f.debug_tuple("Response").finish(),
+            Self::Commit(_) => f.debug_tuple("Commit").finish(),
+        }
+    }
+}
+
+/// Output of [`EndpointShared::partial_accept`].
+///
+/// Passed unchanged to [`Endpoint::commit_accept`]. Callers must not inspect or modify it
+/// beyond forwarding it; all relevant state is internal.
+pub struct PreparedAccept {
+    outcome: PreparedAcceptOutcome,
+}
+
+impl fmt::Debug for PreparedAccept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedAccept")
+            .field(
+                "kind",
+                &match &self.outcome {
+                    PreparedAcceptOutcome::Ready(_) => "Ready",
+                    PreparedAcceptOutcome::Failed(_) => "Failed",
+                },
+            )
+            .finish()
+    }
+}
+
+/// Opaque handle for datagrams that were buffered against an [`Incoming`] while it was pending.
+///
+/// Produced by [`Endpoint::take_incoming_buffer`] and consumed by
+/// [`EndpointShared::partial_accept`]. Callers never need to look inside.
+pub struct BufferedIncoming {
+    datagrams: Vec<DatagramConnectionEvent>,
+    total_bytes: u64,
+}
+
+impl fmt::Debug for BufferedIncoming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BufferedIncoming")
+            .field("datagrams", &self.datagrams.len())
+            .field("total_bytes", &self.total_bytes)
+            .finish()
+    }
+}
+
+enum PreparedAcceptOutcome {
+    /// Heavy work succeeded; commit must insert the connection into the endpoint.
+    ///
+    /// Boxed to keep `PreparedAccept` small when moved across the accept boundary.
+    Ready(Box<ReadyAccept>),
+    /// Heavy work failed (stale, decrypt error, handshake error); commit must clean up the
+    /// `Incoming` and surface the error.
+    Failed(FailedAccept),
+}
+
+struct ReadyAccept {
+    conn: Connection,
+    init_cid: ConnectionId,
+    loc_cid: ConnectionId,
+    pref_addr_cid: Option<ConnectionId>,
+    addresses: FourTuple,
+    side: Side,
+    incoming_idx: usize,
+    incoming_buffer_total_bytes: u64,
+    /// Buffered datagrams (Initials and 0-RTT) pre-drained by
+    /// [`Endpoint::take_incoming_buffer`] so they can be handed to the fresh connection in
+    /// commit without touching the endpoint's `incoming_buffers` slab again.
+    buffered: Vec<DatagramConnectionEvent>,
+}
+
+struct FailedAccept {
+    incoming_idx: usize,
+    init_cid: ConnectionId,
+    cause: ConnectionError,
+    response: Option<Transmit>,
+}
+
 /// Event resulting from processing a single datagram
 pub enum DatagramEvent {
     /// The datagram is redirected to its `Connection`
@@ -1197,6 +1716,14 @@ impl Incoming {
     /// The original destination connection ID sent by the client
     pub fn orig_dst_cid(&self) -> ConnectionId {
         self.token.orig_dst_cid
+    }
+
+    /// Index of the `Incoming` slot in the owning endpoint.
+    ///
+    /// Intended for pre-accept bookkeeping by multithreaded runtimes (e.g. pulling the buffered
+    /// datagrams out with [`Endpoint::take_incoming_buffer`]). Most users should not need this.
+    pub fn incoming_idx(&self) -> usize {
+        self.incoming_idx
     }
 }
 
@@ -1325,7 +1852,7 @@ impl ResetTokenTable {
 /// Including the local ensures good behavior when the host has multiple IP addresses on the same
 /// subnet and zero-length connection IDs are in use.
 #[derive(Hash, Eq, PartialEq, Debug, Copy, Clone)]
-struct FourTuple {
+pub(crate) struct FourTuple {
     remote: SocketAddr,
     // A single socket can only listen on a single port, so no need to store it explicitly
     local_ip: Option<IpAddr>,

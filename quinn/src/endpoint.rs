@@ -439,6 +439,10 @@ impl Drop for EndpointDriver {
 pub(crate) struct EndpointInner {
     pub(crate) state: Mutex<State>,
     pub(crate) shared: Shared,
+    /// Read-mostly protocol state cloned out of `state.inner` at construction time. Exposed so
+    /// lock-free fast paths (`partial_accept`, `partial_handle`) can run without touching the
+    /// main `state` mutex.
+    pub(crate) proto_shared: Arc<proto::EndpointShared>,
 }
 
 impl EndpointInner {
@@ -447,26 +451,50 @@ impl EndpointInner {
         incoming: proto::Incoming,
         server_config: Option<Arc<ServerConfig>>,
     ) -> Result<Connecting, ConnectionError> {
+        // Snapshot the bits of mutable endpoint state we need (buffered Initials/0-RTT, RNG
+        // seed material, wall-clock) and borrow a scratch buffer from the freelist. This
+        // section is intentionally tiny so the main lock is released before the expensive
+        // cryptographic and TLS setup work runs below.
+        let (now, rng_seed, buffered, mut response_buffer) = {
+            let mut state = self.state.lock().unwrap();
+            let now = state.runtime.now();
+            let buffered = state.inner.take_incoming_buffer(incoming.incoming_idx());
+            let mut rng_seed = [0u8; 32];
+            state.inner.rng_fill(&mut rng_seed);
+            let response_buffer = state.take_response_buffer();
+            (now, rng_seed, buffered, response_buffer)
+        };
+
+        // Heavy, off-lock: payload decrypt, transport-parameter build, rustls session setup,
+        // `Connection::new`, and first-packet handshake processing.
+        let prepared = self.proto_shared.partial_accept(
+            incoming,
+            now,
+            &mut response_buffer,
+            server_config,
+            rng_seed,
+            buffered,
+        );
+
+        // Short commit section: insert into slab + index, drain buffered datagrams.
         let mut state = self.state.lock().unwrap();
-        let mut response_buffer = Vec::new();
-        let now = state.runtime.now();
-        match state
-            .inner
-            .accept(incoming, now, &mut response_buffer, server_config)
-        {
+        match state.inner.commit_accept(prepared, &mut response_buffer) {
             Ok((handle, conn)) => {
                 state.stats.accepted_handshakes += 1;
                 let sender = state.socket.create_sender();
                 let runtime = state.runtime.clone();
-                Ok(state
+                let connecting = state
                     .recv_state
                     .connections
-                    .insert(handle, conn, sender, runtime))
+                    .insert(handle, conn, sender, runtime);
+                state.return_response_buffer(response_buffer);
+                Ok(connecting)
             }
             Err(error) => {
                 if let Some(transmit) = error.response {
                     respond(transmit, &response_buffer, &mut state.sender);
                 }
+                state.return_response_buffer(response_buffer);
                 Err(error.cause)
             }
         }
@@ -475,16 +503,24 @@ impl EndpointInner {
     pub(crate) fn refuse(&self, incoming: proto::Incoming) {
         let mut state = self.state.lock().unwrap();
         state.stats.refused_handshakes += 1;
-        let mut response_buffer = Vec::new();
+        let mut response_buffer = state.take_response_buffer();
         let transmit = state.inner.refuse(incoming, &mut response_buffer);
         respond(transmit, &response_buffer, &mut state.sender);
+        state.return_response_buffer(response_buffer);
     }
 
     pub(crate) fn retry(&self, incoming: proto::Incoming) -> Result<(), proto::RetryError> {
         let mut state = self.state.lock().unwrap();
-        let mut response_buffer = Vec::new();
-        let transmit = state.inner.retry(incoming, &mut response_buffer)?;
+        let mut response_buffer = state.take_response_buffer();
+        let transmit = match state.inner.retry(incoming, &mut response_buffer) {
+            Ok(t) => t,
+            Err(e) => {
+                state.return_response_buffer(response_buffer);
+                return Err(e);
+            }
+        };
         respond(transmit, &response_buffer, &mut state.sender);
+        state.return_response_buffer(response_buffer);
         Ok(())
     }
 
@@ -511,6 +547,26 @@ pub(crate) struct State {
     runtime: Arc<dyn Runtime>,
     stats: EndpointStats,
     default_client_config: Option<ClientConfig>,
+    /// Free-list of byte buffers used to stage stateless responses (initial closes, retries,
+    /// version negotiations) from `accept`/`refuse`/`retry`. Keeps a steady-state allocation
+    /// count of zero even though every call needs a scratch buffer.
+    response_buffers: Vec<Vec<u8>>,
+}
+
+/// Maximum number of response buffers kept on the free-list.
+const RESPONSE_BUFFER_FREELIST_CAP: usize = 8;
+
+impl State {
+    fn take_response_buffer(&mut self) -> Vec<u8> {
+        self.response_buffers.pop().unwrap_or_default()
+    }
+
+    fn return_response_buffer(&mut self, mut buf: Vec<u8>) {
+        if self.response_buffers.len() < RESPONSE_BUFFER_FREELIST_CAP {
+            buf.clear();
+            self.response_buffers.push(buf);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -751,12 +807,14 @@ impl EndpointRef {
         let (sender, events) = mpsc::unbounded_channel();
         let recv_state = RecvState::new(sender, socket.max_receive_segments(), &inner);
         let sender = socket.create_sender();
+        let proto_shared = inner.shared().clone();
         Self(Arc::new(EndpointInner {
             shared: Shared {
                 incoming: Notify::new(),
                 idle: Notify::new(),
                 ref_count: AtomicUsize::new(0),
             },
+            proto_shared,
             state: Mutex::new(State {
                 socket,
                 sender,
@@ -770,6 +828,7 @@ impl EndpointRef {
                 runtime,
                 stats: EndpointStats::default(),
                 default_client_config: None,
+                response_buffers: Vec::new(),
             }),
         }))
     }
