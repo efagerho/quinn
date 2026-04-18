@@ -170,12 +170,12 @@ impl EndpointShared {
             _ => None,
         };
 
-        HandleOutcome::Commit(Box::new(NeedsCommit {
+        HandleOutcome::Commit(NeedsCommit {
             addresses,
             event,
             datagram_len,
             initial_keys,
-        }))
+        })
     }
 
     /// Read-only preparation stage of `accept`.
@@ -560,7 +560,7 @@ impl Endpoint {
         } = match outcome {
             HandleOutcome::Drop => return None,
             HandleOutcome::Response(t) => return Some(DatagramEvent::Response(t)),
-            HandleOutcome::Commit(inner) => *inner,
+            HandleOutcome::Commit(inner) => inner,
         };
 
         let dst_cid = event.first_decode.dst_cid();
@@ -1542,6 +1542,13 @@ impl IndexMut<ConnectionHandle> for Slab<ConnectionMeta> {
 ///
 /// Passed unchanged to [`Endpoint::commit_handle`]. Callers must not inspect or modify it
 /// beyond forwarding it; all relevant state is internal.
+// The `Commit` variant is intentionally stored inline to eliminate the per-datagram
+// `Box<NeedsCommit>` allocation that would otherwise sit on the ingress hot path. In
+// quinn's driver loop `HandleOutcome` is moved into a caller-owned `Vec<NeedsCommit>`
+// for the commit phase, so the enum size difference never propagates to a long-lived
+// container and the pre-refactor allocation profile of `proto::Endpoint::handle` is
+// restored.
+#[allow(clippy::large_enum_variant)]
 pub enum HandleOutcome {
     /// Datagram should be silently dropped. Commit stage is a no-op.
     Drop,
@@ -1549,9 +1556,7 @@ pub enum HandleOutcome {
     /// caller-provided buffer.
     Response(Transmit),
     /// Datagram requires state-mutating commit work.
-    ///
-    /// The inner value is boxed to keep `HandleOutcome` small on the datagram hot path.
-    Commit(Box<NeedsCommit>),
+    Commit(NeedsCommit),
 }
 
 /// Context passed from [`EndpointShared::partial_handle`] to [`Endpoint::commit_handle`].
