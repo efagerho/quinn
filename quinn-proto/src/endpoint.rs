@@ -568,7 +568,14 @@ impl Endpoint {
         if let Some(route_to) = self.index.get(&addresses, &event.first_decode) {
             // Handle packet on existing connection
             match route_to {
-                RouteDatagramTo::Incoming(incoming_idx) => {
+                // `Accepting(idx)` means an off-lock `partial_accept` is in
+                // flight for the same `incoming_idx`; the datagram is buffered
+                // into the same slab slot so `commit_accept` can replay it
+                // into the freshly-created `Connection`, instead of this path
+                // creating a duplicate `Incoming` that would later collide on
+                // the initial CID.
+                RouteDatagramTo::Incoming(incoming_idx)
+                | RouteDatagramTo::Accepting(incoming_idx) => {
                     let incoming_buffer = &mut self.incoming_buffers[incoming_idx];
                     let server_config = self
                         .shared
@@ -939,7 +946,8 @@ impl Endpoint {
         buf: &mut Vec<u8>,
         server_config: Option<Arc<ServerConfig>>,
     ) -> Result<(ConnectionHandle, Connection), Box<AcceptError>> {
-        let buffered = self.take_incoming_buffer(incoming.incoming_idx);
+        let init_dst_cid = incoming.init_dst_cid();
+        let buffered = self.take_incoming_buffer(incoming.incoming_idx, init_dst_cid);
         let mut rng_seed = [0u8; 32];
         self.rng.fill_bytes(&mut rng_seed);
         let prepared = self.shared.clone().partial_accept(
@@ -953,17 +961,42 @@ impl Endpoint {
         self.commit_accept(prepared, buf)
     }
 
-    /// Pre-accept helper: move buffered 0-RTT/Initial datagrams out of the `Incoming` slot.
+    /// Pre-accept helper: move buffered 0-RTT/Initial datagrams out of the `Incoming` slot **and**
+    /// flip its routing entry to [`RouteDatagramTo::Accepting`] so datagrams arriving during the
+    /// off-lock accept window are appended to the same slab slot.
     ///
     /// Returns an opaque [`BufferedIncoming`] containing the drained datagram vector plus the
     /// number of bytes it represented, so [`Endpoint::commit_accept`] can finalise the
     /// accounting when it later removes the slab slot. Intended for `quinn`-style callers that
     /// pull this data under the endpoint mutex, then run [`EndpointShared::partial_accept`]
     /// off-lock, then call [`Endpoint::commit_accept`] under the mutex again.
-    pub fn take_incoming_buffer(&mut self, incoming_idx: usize) -> BufferedIncoming {
+    ///
+    /// `init_dst_cid` is the peer-chosen destination CID from the Initial that opened this
+    /// `Incoming` (see [`Incoming::init_dst_cid`]); a zero-length CID turns the routing flip
+    /// into a no-op, matching the original `insert_initial_incoming` behaviour.
+    pub fn take_incoming_buffer(
+        &mut self,
+        incoming_idx: usize,
+        init_dst_cid: ConnectionId,
+    ) -> BufferedIncoming {
         let buffer = &mut self.incoming_buffers[incoming_idx];
         let datagrams = mem::take(&mut buffer.datagrams);
+        // `buffer.total_bytes` is intentionally left unchanged: during the
+        // off-lock window, `commit_handle` may append more datagrams and their
+        // bytes will accumulate on top of the existing total. Both the
+        // per-incoming and the endpoint-wide byte counters stay in sync with
+        // whatever `buffer.total_bytes` currently reflects, and `commit_accept`
+        // subtracts exactly that when the slot is finally removed.
         let total_bytes = buffer.total_bytes;
+        if !init_dst_cid.is_empty() {
+            // Rewrite the `Incoming(idx)` routing entry to `Accepting(idx)`.
+            // The slot still exists, so any in-flight datagram hitting
+            // `commit_handle` will follow the `Accepting` arm and buffer into
+            // the same slab slot we are about to feed into `partial_accept`.
+            self.index
+                .connection_ids_initial
+                .insert(init_dst_cid, RouteDatagramTo::Accepting(incoming_idx));
+        }
         BufferedIncoming {
             datagrams,
             total_bytes,
@@ -1082,13 +1115,29 @@ impl Endpoint {
                 });
                 debug_assert_eq!(id, ch.0, "connection handle allocation out of sync");
                 self.index.insert_conn(addresses, loc_cid, ch, side);
+                // `insert_initial` overwrites the `Accepting(idx)` entry with
+                // `Connection(ch)`, so any datagram arriving after this point
+                // will be routed directly to the live connection via
+                // `ConnectionEvent` instead of being appended to the soon-to-be
+                // -removed slot.
                 self.index.insert_initial(init_cid, ch);
 
+                // `incoming_buffer_total_bytes` is the snapshot taken at the
+                // start of the off-lock window; `buffer.total_bytes` is the
+                // current slot size, which may be larger if `commit_handle`
+                // appended more datagrams via the `Accepting` route while
+                // `partial_accept` was running. Subtract the live value so
+                // endpoint-wide accounting stays correct, and replay the
+                // during-window datagrams *after* the pre-window ones to
+                // preserve arrival order.
                 let buffer = self.incoming_buffers.remove(incoming_idx);
-                self.all_incoming_buffers_total_bytes -= incoming_buffer_total_bytes;
-                debug_assert_eq!(buffer.total_bytes, incoming_buffer_total_bytes);
+                let _ = incoming_buffer_total_bytes; // retained for the opaque carrier type
+                self.all_incoming_buffers_total_bytes -= buffer.total_bytes;
 
                 for event in buffered {
+                    conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)));
+                }
+                for event in buffer.datagrams {
                     conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)));
                 }
 
@@ -1355,7 +1404,15 @@ struct IncomingBuffer {
 /// Part of protocol state incoming datagrams can be routed to
 #[derive(Copy, Clone, Debug)]
 enum RouteDatagramTo {
+    /// Associated with a pre-accept `Incoming` that has not yet had its
+    /// buffered datagrams drained.
     Incoming(usize),
+    /// Associated with an `Incoming` whose buffered datagrams are being drained
+    /// off-lock by `EndpointShared::partial_accept`. Datagrams arriving during
+    /// this window are appended to the same slab slot so they can be replayed
+    /// into the fresh `Connection` by `commit_accept`, instead of being
+    /// reprocessed as (possibly duplicate) new Initials by `commit_handle`.
+    Accepting(usize),
     Connection(ConnectionHandle),
 }
 
@@ -1729,6 +1786,17 @@ impl Incoming {
     /// datagrams out with [`Endpoint::take_incoming_buffer`]). Most users should not need this.
     pub fn incoming_idx(&self) -> usize {
         self.incoming_idx
+    }
+
+    /// Destination CID chosen by the peer in the Initial packet that created this `Incoming`.
+    ///
+    /// This is the key under which the routing table entry for this incoming connection is
+    /// stored. Multithreaded runtimes need it to arm the split-window `Accepting` route so that
+    /// retransmitted Initials / 0-RTT packets arriving while `partial_accept` is running get
+    /// buffered into the same slot instead of being re-admitted as a second `Incoming`.
+    #[doc(hidden)]
+    pub fn init_dst_cid(&self) -> ConnectionId {
+        self.packet.header.dst_cid
     }
 }
 

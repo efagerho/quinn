@@ -711,9 +711,17 @@ impl EndpointInner {
         // section is intentionally tiny so the main lock is released before the expensive
         // cryptographic and TLS setup work runs below.
         let now = self.runtime.now();
+        let init_dst_cid = incoming.init_dst_cid();
         let (rng_seed, buffered, mut response_buffer) = {
             let mut state = self.state.lock().unwrap();
-            let buffered = state.inner.take_incoming_buffer(incoming.incoming_idx());
+            // Flip the `Incoming(idx)` routing entry to `Accepting(idx)` while
+            // we still hold the state mutex, so any datagram arriving for this
+            // connection while `partial_accept` runs below gets buffered into
+            // the same slab slot instead of racing `commit_handle` into a
+            // duplicate `Incoming` that will collide on the initial CID.
+            let buffered = state
+                .inner
+                .take_incoming_buffer(incoming.incoming_idx(), init_dst_cid);
             let mut rng_seed = [0u8; 32];
             state.inner.rng_fill(&mut rng_seed);
             let response_buffer = state.take_response_buffer();
