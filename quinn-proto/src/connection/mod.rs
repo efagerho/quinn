@@ -532,8 +532,11 @@ impl Connection {
             // don't account for coalesced packets potentially occupying space because frames can
             // always spill into the next datagram.
             let pn = self.packet_number_filter.peek(&self.spaces[SpaceId::Data]);
-            let frame_space_1rtt =
-                segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+            // `predict_1rtt_overhead` is `pn`- and state-dependent but does not depend on
+            // `segment_size`, so we compute it once per iteration and reuse it below if
+            // `segment_size` shrinks after starting the first GSO datagram.
+            let overhead_1rtt = self.predict_1rtt_overhead(Some(pn));
+            let frame_space_1rtt = segment_size.saturating_sub(overhead_1rtt);
 
             // Is there data or a close message to send in this space?
             let can_send = self.space_can_send(space_id, frame_space_1rtt);
@@ -692,8 +695,10 @@ impl Connection {
                         // that time we haven't determined whether we're going to coalesce with the
                         // first datagram or potentially pad it to `MIN_INITIAL_SIZE`.
                         if space_id == SpaceId::Data {
-                            let frame_space_1rtt =
-                                segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+                            // Reuse the `overhead_1rtt` computed at the top of this iteration:
+                            // it only depends on `pn` and per-connection state, which haven't
+                            // changed since then.
+                            let frame_space_1rtt = segment_size.saturating_sub(overhead_1rtt);
                             if self.space_can_send(space_id, frame_space_1rtt).is_empty() {
                                 break;
                             }
