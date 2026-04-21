@@ -54,10 +54,15 @@ impl<'a> Streams<'a> {
         }
 
         self.state.next[dir as usize] += 1;
-        let id = StreamId::new(self.state.side, dir, self.state.next[dir as usize] - 1);
-        self.state.insert(false, id);
+        // Under lazy population we don't insert a `None` placeholder; the send (and recv, for
+        // bidi) state is created on first actual access via `send_state_mut` / `recv_state_mut`.
+        // The ID space is tracked by `self.state.next[dir]`.
         self.state.send_streams += 1;
-        Some(id)
+        Some(StreamId::new(
+            self.state.side,
+            dir,
+            self.state.next[dir as usize] - 1,
+        ))
     }
 
     /// Accept a remotely initiated stream of a certain directionality, if possible
@@ -134,13 +139,18 @@ impl RecvStream<'_> {
     /// Discards unread data and notifies the peer to stop transmitting. Once stopped, further
     /// attempts to operate on a stream will yield `ClosedStream` errors.
     pub fn stop(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
-        let mut entry = match self.state.recv.entry(self.id) {
-            hash_map::Entry::Occupied(s) => s,
-            hash_map::Entry::Vacant(_) => return Err(ClosedStream { _private: () }),
-        };
-        let stream = get_or_insert_recv(self.state.stream_receive_window)(entry.get_mut());
+        // Materialize recv state if needed (the peer may not have sent anything yet).
+        let closed = self.state.recv_closed(self.id).contains(self.id.index());
+        let stream = get_or_insert_recv(
+            self.state.recv.entry(self.id),
+            self.state.stream_receive_window,
+            closed,
+            &mut self.state.free_recv,
+        )
+        .ok_or(ClosedStream { _private: () })?;
 
         let (read_credits, stop_sending) = stream.stop()?;
+        let final_offset_unknown = stream.final_offset_unknown();
         if stop_sending.should_transmit() {
             self.pending.stop_sending.push(frame::StopSending {
                 id: self.id,
@@ -151,8 +161,12 @@ impl RecvStream<'_> {
         // We need to keep stopped streams around until they're finished or reset so we can update
         // connection-level flow control to account for discarded data. Otherwise, we can discard
         // state immediately.
-        if !stream.final_offset_unknown() {
-            let recv = entry.remove().expect("must have recv when stopping");
+        if !final_offset_unknown {
+            let recv = self
+                .state
+                .recv
+                .remove(&self.id)
+                .expect("must have recv when stopping");
             self.state.stream_recv_freed(self.id, recv);
         }
 
@@ -168,10 +182,16 @@ impl RecvStream<'_> {
     /// After returning `Ok(Some(_))` once, stream state will be discarded and all future calls will
     /// return `Err(ClosedStream)`.
     pub fn received_reset(&mut self) -> Result<Option<VarInt>, ClosedStream> {
+        // The stream is only reachable here if it has live state; closed streams (including
+        // fully-freed ones) return `Err(ClosedStream)`.
         let hash_map::Entry::Occupied(entry) = self.state.recv.entry(self.id) else {
-            return Err(ClosedStream { _private: () });
+            if self.state.recv_closed(self.id).contains(self.id.index()) {
+                return Err(ClosedStream { _private: () });
+            }
+            // Allocated but never had any recv activity, so it can't have been reset.
+            return Ok(None);
         };
-        let Some(s) = entry.get().as_ref().and_then(|s| s.as_open_recv()) else {
+        let Some(s) = entry.get().as_open_recv() else {
             return Ok(None);
         };
         if s.stopped {
@@ -184,8 +204,7 @@ impl RecvStream<'_> {
         // Clean up state after application observes the reset, since there's no reason for the
         // application to attempt to read or stop the stream once it knows it's reset
         let (_, recv) = entry.remove_entry();
-        self.state
-            .stream_recv_freed(self.id, recv.expect("must have recv on reset"));
+        self.state.stream_recv_freed(self.id, recv);
         self.state.queue_max_stream_id(self.pending);
 
         Ok(Some(code))
@@ -243,12 +262,8 @@ impl<'a> SendStream<'a> {
         let limit = self.state.write_limit();
 
         let max_send_data = self.state.max_send_data(self.id);
-
-        let stream = self
-            .state
-            .send
-            .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+        let closed = self.state.send_closed(self.id).contains(self.id.index());
+        let stream = get_or_insert_send(self.state.send.entry(self.id), max_send_data, closed)
             .ok_or(WriteError::ClosedStream)?;
 
         if limit == 0 {
@@ -276,11 +291,30 @@ impl<'a> SendStream<'a> {
 
     /// Check if this stream was stopped, get the reason if it was
     pub fn stopped(&self) -> Result<Option<VarInt>, ClosedStream> {
-        match self.state.send.get(&self.id).as_ref() {
-            Some(Some(s)) => Ok(s.stop_reason),
-            Some(None) => Ok(None),
-            None => Err(ClosedStream { _private: () }),
+        if let Some(s) = self.state.send.get(&self.id) {
+            return Ok(s.stop_reason);
         }
+        // Not materialized. Distinguish "allocated but never written" (Ok(None)) from
+        // "previously closed" (Err(ClosedStream)).
+        if self.state.send_closed(self.id).contains(self.id.index()) {
+            return Err(ClosedStream { _private: () });
+        }
+        // For remote-initiated unis, `stopped` doesn't apply — but matching the old behavior
+        // returns Err for any id not present in the send map. Use the closed-set check plus
+        // allocation check: if the id isn't in the locally-allocated send space, treat as closed.
+        if self.id.initiator() == self.state.side {
+            if self.state.is_local_unopened(self.id) {
+                return Err(ClosedStream { _private: () });
+            }
+            return Ok(None);
+        }
+        // Remote-initiated: only bidi has a send side on our end.
+        if self.id.dir() == Dir::Bi
+            && self.id.index() < self.state.max_remote[self.id.dir() as usize]
+        {
+            return Ok(None);
+        }
+        Err(ClosedStream { _private: () })
     }
 
     /// Finish a send stream, signalling that no more data will be sent.
@@ -290,11 +324,8 @@ impl<'a> SendStream<'a> {
     /// [`StreamEvent::Finished`]: crate::StreamEvent::Finished
     pub fn finish(&mut self) -> Result<(), FinishError> {
         let max_send_data = self.state.max_send_data(self.id);
-        let stream = self
-            .state
-            .send
-            .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+        let closed = self.state.send_closed(self.id).contains(self.id.index());
+        let stream = get_or_insert_send(self.state.send.entry(self.id), max_send_data, closed)
             .ok_or(FinishError::ClosedStream)?;
 
         let was_pending = stream.is_pending();
@@ -312,11 +343,8 @@ impl<'a> SendStream<'a> {
     /// - when applied to a receive stream
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
         let max_send_data = self.state.max_send_data(self.id);
-        let stream = self
-            .state
-            .send
-            .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+        let closed = self.state.send_closed(self.id).contains(self.id.index());
+        let stream = get_or_insert_send(self.state.send.entry(self.id), max_send_data, closed)
             .ok_or(ClosedStream { _private: () })?;
 
         if matches!(stream.state, SendState::ResetSent) {
@@ -341,11 +369,8 @@ impl<'a> SendStream<'a> {
     /// - when applied to a receive stream
     pub fn set_priority(&mut self, priority: i32) -> Result<(), ClosedStream> {
         let max_send_data = self.state.max_send_data(self.id);
-        let stream = self
-            .state
-            .send
-            .get_mut(&self.id)
-            .map(get_or_insert_send(max_send_data))
+        let closed = self.state.send_closed(self.id).contains(self.id.index());
+        let stream = get_or_insert_send(self.state.send.entry(self.id), max_send_data, closed)
             .ok_or(ClosedStream { _private: () })?;
 
         stream.priority = priority;
@@ -357,13 +382,25 @@ impl<'a> SendStream<'a> {
     /// # Panics
     /// - when applied to a receive stream
     pub fn priority(&self) -> Result<i32, ClosedStream> {
-        let stream = self
-            .state
-            .send
-            .get(&self.id)
-            .ok_or(ClosedStream { _private: () })?;
-
-        Ok(stream.as_ref().map(|s| s.priority).unwrap_or_default())
+        if let Some(stream) = self.state.send.get(&self.id) {
+            return Ok(stream.priority);
+        }
+        if self.state.send_closed(self.id).contains(self.id.index()) {
+            return Err(ClosedStream { _private: () });
+        }
+        // Allocated but never materialized: return the default priority.
+        if self.id.initiator() == self.state.side {
+            if self.state.is_local_unopened(self.id) {
+                return Err(ClosedStream { _private: () });
+            }
+            return Ok(Default::default());
+        }
+        if self.id.dir() == Dir::Bi
+            && self.id.index() < self.state.max_remote[self.id.dir() as usize]
+        {
+            return Ok(Default::default());
+        }
+        Err(ClosedStream { _private: () })
     }
 }
 

@@ -1,13 +1,11 @@
-use std::collections::hash_map::Entry;
 use std::mem;
 
 use thiserror::Error;
 use tracing::debug;
 
-use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
-use crate::connection::streams::state::StreamRecv;
+use crate::connection::streams::state::{StreamRecv, get_or_insert_recv};
 use crate::{TransportError, VarInt, frame};
 
 #[derive(Debug, Default)]
@@ -258,16 +256,26 @@ impl<'a> Chunks<'a> {
         streams: &'a mut StreamsState,
         pending: &'a mut Retransmits,
     ) -> Result<Self, ReadableError> {
-        let mut entry = match streams.recv.entry(id) {
-            Entry::Occupied(entry) => entry,
-            Entry::Vacant(_) => return Err(ReadableError::ClosedStream),
-        };
-
-        let mut recv =
-            match get_or_insert_recv(streams.stream_receive_window)(entry.get_mut()).stopped {
-                true => return Err(ReadableError::ClosedStream),
-                false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
-            };
+        // Materialize recv state if the stream is allocated but has no recv frames yet; short
+        // circuits to `ClosedStream` when the stream has already been closed.
+        let closed = streams.recv_closed(id).contains(id.index());
+        let recv_ref = get_or_insert_recv(
+            streams.recv.entry(id),
+            streams.stream_receive_window,
+            closed,
+            &mut streams.free_recv,
+        )
+        .ok_or(ReadableError::ClosedStream)?;
+        if recv_ref.stopped {
+            return Err(ReadableError::ClosedStream);
+        }
+        // Remove the entry to take ownership of the inner `Recv`; it is reinserted in
+        // `finalize_inner` if the stream remains readable afterward.
+        let mut recv = streams
+            .recv
+            .remove(&id)
+            .expect("just materialized")
+            .into_inner();
 
         recv.assembler.ensure_ordering(ordered)?;
         Ok(Self {
@@ -366,9 +374,7 @@ impl<'a> Chunks<'a> {
                 self.pending.max_stream_data.insert(self.id);
             }
             // Return the stream to storage for future use
-            self.streams
-                .recv
-                .insert(self.id, Some(StreamRecv::Open(rs)));
+            self.streams.recv.insert(self.id, StreamRecv::Open(rs));
         }
 
         // Issue connection-level flow control credit for any data we read regardless of state

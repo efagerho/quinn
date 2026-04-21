@@ -17,6 +17,7 @@ use crate::{
     coding::BufMutExt,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
+    range_set::ArrayRangeSet,
     transport_parameters::TransportParameters,
 };
 
@@ -68,10 +69,27 @@ impl StreamRecv {
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
     pub(super) side: Side,
-    // Set of streams that are currently open, or could be immediately opened by the peer
-    pub(super) send: FxHashMap<StreamId, Option<Box<Send>>>,
-    pub(super) recv: FxHashMap<StreamId, Option<StreamRecv>>,
+    /// Map of streams that currently have materialized send-side state.
+    ///
+    /// In contrast to the pre-population model that used to track the allocated ID space here
+    /// via `Option<Box<Send>>` entries (with `None` meaning "pre-allocated, no state yet"),
+    /// entries are now created lazily on first write/access. The allocated ID space is derived
+    /// from `self.next[dir]` (locally-initiated streams) and `self.max_remote[dir]` (remote-
+    /// initiated streams); see [`closed_send`] for how "closed" is distinguished from
+    /// "allocated but never materialized".
+    pub(super) send: FxHashMap<StreamId, Box<Send>>,
+    /// Map of streams that currently have materialized recv-side state. See `send` for the
+    /// lazy-materialization semantics.
+    pub(super) recv: FxHashMap<StreamId, StreamRecv>,
     pub(super) free_recv: Vec<StreamRecv>,
+    /// Stream indices whose send half has been freed.
+    ///
+    /// Indexed by `[local_bit][dir]` where `local_bit == 1` when the stream is locally-
+    /// initiated. Used to distinguish "allocated but never had send state" from "had send
+    /// state and was closed" for streams not currently in `send`.
+    send_closed: [[ArrayRangeSet; 2]; 2],
+    /// Stream indices whose recv half has been freed. Same layout as `send_closed`.
+    recv_closed: [[ArrayRangeSet; 2]; 2],
     pub(super) next: [u64; 2],
     /// Maximum number of locally-initiated streams that may be opened over the lifetime of the
     /// connection so far, per direction
@@ -149,11 +167,13 @@ impl StreamsState {
         receive_window: VarInt,
         stream_receive_window: VarInt,
     ) -> Self {
-        let mut this = Self {
+        Self {
             side,
             send: FxHashMap::default(),
             recv: FxHashMap::default(),
             free_recv: Vec::new(),
+            send_closed: Default::default(),
+            recv_closed: Default::default(),
             next: [0, 0],
             max: [0, 0],
             max_remote: [max_remote_bi.into(), max_remote_uni.into()],
@@ -181,15 +201,7 @@ impl StreamsState {
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
-        };
-
-        for dir in Dir::iter() {
-            for i in 0..this.max_remote[dir as usize] {
-                this.insert(true, StreamId::new(!side, dir, i));
-            }
         }
-
-        this
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -199,10 +211,12 @@ impl StreamsState {
         self.max[Dir::Bi as usize] = params.initial_max_streams_bidi.into();
         self.max[Dir::Uni as usize] = params.initial_max_streams_uni.into();
         self.received_max_data(params.initial_max_data);
-        for i in 0..self.max_remote[Dir::Bi as usize] {
-            let id = StreamId::new(!self.side, Dir::Bi, i);
-            if let Some(s) = self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                s.max_data = params.initial_max_stream_data_bidi_local.into();
+        // Only bidi streams whose send side has already been materialized need an update; all
+        // streams that materialize later pick up the new limit via `max_send_data()` and
+        // `get_or_insert_send()`.
+        for (&id, stream) in self.send.iter_mut() {
+            if id.initiator() != self.side && id.dir() == Dir::Bi {
+                stream.max_data = params.initial_max_stream_data_bidi_local.into();
             }
         }
     }
@@ -212,10 +226,6 @@ impl StreamsState {
     fn ensure_remote_streams(&mut self, dir: Dir) {
         let new_count = self.max_concurrent_remote_count[dir as usize]
             .saturating_sub(self.allocated_remote_count[dir as usize]);
-        for i in 0..new_count {
-            let id = StreamId::new(!self.side, dir, self.max_remote[dir as usize] + i);
-            self.insert(true, id);
-        }
         self.allocated_remote_count[dir as usize] += new_count;
         self.max_remote[dir as usize] += new_count;
     }
@@ -225,13 +235,18 @@ impl StreamsState {
         for dir in Dir::iter() {
             for i in 0..self.next[dir as usize] {
                 // We don't bother calling `stream_freed` here because we explicitly reset affected
-                // counters below.
+                // counters below. Entries may be absent if the stream was never materialized.
                 let id = StreamId::new(self.side, dir, i);
-                self.send.remove(&id).unwrap();
+                self.send.remove(&id);
                 if let Dir::Bi = dir {
-                    self.recv.remove(&id).unwrap();
+                    self.recv.remove(&id);
                 }
             }
+            // Clear out the closed-tracking sets for locally-initiated streams so new local opens
+            // starting at index 0 aren't erroneously treated as closed.
+            let local_bit = 1;
+            self.send_closed[local_bit][dir as usize] = ArrayRangeSet::new();
+            self.recv_closed[local_bit][dir as usize] = ArrayRangeSet::new();
             self.next[dir as usize] = 0;
 
             // If 0-RTT was rejected, any flow control frames we sent were lost.
@@ -260,11 +275,13 @@ impl StreamsState {
             debug!("received illegal STREAM frame");
         })?;
 
-        let Some(rs) = self
-            .recv
-            .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
-        else {
+        let closed = self.recv_closed(id).contains(id.index());
+        let Some(rs) = get_or_insert_recv(
+            self.recv.entry(id),
+            self.stream_receive_window,
+            closed,
+            &mut self.free_recv,
+        ) else {
             trace!("dropping frame for closed stream");
             return Ok(ShouldTransmit(false));
         };
@@ -285,7 +302,7 @@ impl StreamsState {
 
         // Stopped streams become closed instantly on FIN, so check whether we need to clean up
         if closed {
-            let rs = self.recv.remove(&id).flatten().unwrap();
+            let rs = self.recv.remove(&id).unwrap();
             self.stream_recv_freed(id, rs);
         }
 
@@ -310,11 +327,13 @@ impl StreamsState {
             debug!("received illegal RESET_STREAM frame");
         })?;
 
-        let Some(rs) = self
-            .recv
-            .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
-        else {
+        let closed = self.recv_closed(id).contains(id.index());
+        let Some(rs) = get_or_insert_recv(
+            self.recv.entry(id),
+            self.stream_receive_window,
+            closed,
+            &mut self.free_recv,
+        ) else {
             trace!("received RESET_STREAM on closed stream");
             return Ok(ShouldTransmit(false));
         };
@@ -334,7 +353,7 @@ impl StreamsState {
         let end = rs.end;
         if stopped {
             // Stopped streams should be disposed immediately on reset
-            let rs = self.recv.remove(&id).flatten().unwrap();
+            let rs = self.recv.remove(&id).unwrap();
             self.stream_recv_freed(id, rs);
         }
         self.on_stream_frame(!stopped, id);
@@ -355,11 +374,8 @@ impl StreamsState {
     #[allow(unreachable_pub)] // fuzzing only
     pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
         let max_send_data = self.max_send_data(id);
-        let Some(stream) = self
-            .send
-            .get_mut(&id)
-            .map(get_or_insert_send(max_send_data))
-        else {
+        let closed = self.send_closed(id).contains(id.index());
+        let Some(stream) = get_or_insert_send(self.send.entry(id), max_send_data, closed) else {
             return;
         };
 
@@ -374,7 +390,7 @@ impl StreamsState {
         match self.send.entry(id) {
             hash_map::Entry::Vacant(_) => {}
             hash_map::Entry::Occupied(e) => {
-                if let Some(SendState::ResetSent) = e.get().as_ref().map(|s| s.state) {
+                if matches!(e.get().state, SendState::ResetSent) {
                     e.remove_entry();
                     self.stream_freed(id, StreamHalf::Send);
                 }
@@ -385,19 +401,15 @@ impl StreamsState {
     /// Whether any stream data is queued, regardless of control frames
     pub(crate) fn can_send_stream_data(&self) -> bool {
         // Reset streams may linger in the pending stream list, but will never produce stream frames
-        self.pending.iter().any(|stream| {
-            self.send
-                .get(&stream.id)
-                .and_then(|s| s.as_ref())
-                .is_some_and(|s| !s.is_reset())
-        })
+        self.pending
+            .iter()
+            .any(|stream| self.send.get(&stream.id).is_some_and(|s| !s.is_reset()))
     }
 
     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
     pub(crate) fn can_send_flow_control(&self, id: StreamId) -> bool {
         self.recv
             .get(&id)
-            .and_then(|s| s.as_ref())
             .and_then(|s| s.as_open_recv())
             .is_some_and(|s| s.can_send_flow_control())
     }
@@ -415,7 +427,7 @@ impl StreamsState {
             let Some((id, error_code)) = pending.reset_stream.pop() else {
                 break;
             };
-            let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
+            let Some(stream) = self.send.get_mut(&id) else {
                 continue;
             };
             trace!(stream = %id, "RESET_STREAM");
@@ -482,7 +494,6 @@ impl StreamsState {
             let Some(rs) = self
                 .recv
                 .get_mut(&id)
-                .and_then(|s| s.as_mut())
                 .and_then(|s| s.as_open_recv_mut())
             else {
                 continue;
@@ -550,7 +561,7 @@ impl StreamsState {
 
             let id = stream.id;
 
-            let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
+            let Some(stream) = self.send.get_mut(&id) else {
                 // Stream was reset with pending data and the reset was acknowledged
                 continue;
             };
@@ -627,13 +638,7 @@ impl StreamsState {
             hash_map::Entry::Occupied(e) => e,
         };
 
-        let Some(stream) = entry.get_mut().as_mut() else {
-            // Because we only call this after sending data on this stream,
-            // this closure should be unreachable. If we did somehow screw that up,
-            // then we might hit an underflow below with unpredictable effects down
-            // the line. Best to short-circuit.
-            return;
-        };
+        let stream = entry.get_mut();
 
         if stream.is_reset() {
             // We account for outstanding data on reset streams at time of reset
@@ -652,7 +657,7 @@ impl StreamsState {
     }
 
     pub(crate) fn retransmit(&mut self, frame: frame::StreamMeta) {
-        let Some(stream) = self.send.get_mut(&frame.id).and_then(|s| s.as_mut()) else {
+        let Some(stream) = self.send.get_mut(&frame.id) else {
             // Loss of data on a closed stream is a noop
             return;
         };
@@ -664,22 +669,23 @@ impl StreamsState {
     }
 
     pub(crate) fn retransmit_all_for_0rtt(&mut self) {
-        for dir in Dir::iter() {
-            for index in 0..self.next[dir as usize] {
-                let id = StreamId::new(Side::Client, dir, index);
-                let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
-                    continue;
-                };
-                if stream.pending.is_fully_acked() && !stream.fin_pending {
-                    // Stream data can't be acked in 0-RTT, so we must not have sent anything on
-                    // this stream
-                    continue;
-                }
-                if !stream.is_pending() {
-                    self.pending.push_pending(id, stream.priority);
-                }
-                stream.pending.retransmit_all_for_0rtt();
+        // Only streams with materialized state could possibly have pending data to retransmit.
+        // Under the lazy-population model, the map holds exactly those streams, so iterating it
+        // directly is both correct and cheaper than scanning `0..self.next[dir]`.
+        let mut to_push = Vec::new();
+        for (&id, stream) in self.send.iter_mut() {
+            if stream.pending.is_fully_acked() && !stream.fin_pending {
+                // Stream data can't be acked in 0-RTT, so we must not have sent anything on
+                // this stream
+                continue;
             }
+            if !stream.is_pending() {
+                to_push.push((id, stream.priority));
+            }
+            stream.pending.retransmit_all_for_0rtt();
+        }
+        for (id, priority) in to_push {
+            self.pending.push_pending(id, priority);
         }
     }
 
@@ -721,12 +727,18 @@ impl StreamsState {
         }
 
         let write_limit = self.write_limit();
+        if id.initiator() == self.side && self.is_local_unopened(id) {
+            debug!("got MAX_STREAM_DATA on unopened {}", id);
+            return Err(TransportError::STREAM_STATE_ERROR(
+                "MAX_STREAM_DATA on unopened stream",
+            ));
+        }
+
+        // Materialize send state if the stream hasn't been closed. For closed streams we
+        // silently ignore the credit.
         let max_send_data = self.max_send_data(id);
-        if let Some(ss) = self
-            .send
-            .get_mut(&id)
-            .map(get_or_insert_send(max_send_data))
-        {
+        let closed = self.send_closed(id).contains(id.index());
+        if let Some(ss) = get_or_insert_send(self.send.entry(id), max_send_data, closed) {
             if ss.increase_max_data(offset) {
                 if write_limit > 0 {
                     self.events.push_back(StreamEvent::Writable { id });
@@ -738,11 +750,6 @@ impl StreamsState {
                     self.connection_blocked.push(id);
                 }
             }
-        } else if id.initiator() == self.side && self.is_local_unopened(id) {
-            debug!("got MAX_STREAM_DATA on unopened {}", id);
-            return Err(TransportError::STREAM_STATE_ERROR(
-                "MAX_STREAM_DATA on unopened stream",
-            ));
         }
 
         self.on_stream_frame(false, id);
@@ -765,7 +772,7 @@ impl StreamsState {
 
         if self.write_limit() > 0 {
             while let Some(id) = self.connection_blocked.pop() {
-                let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
+                let Some(stream) = self.send.get_mut(&id) else {
                     continue;
                 };
 
@@ -862,17 +869,28 @@ impl StreamsState {
         expanded
     }
 
-    pub(super) fn insert(&mut self, remote: bool, id: StreamId) {
-        let bi = id.dir() == Dir::Bi;
-        // bidirectional OR (unidirectional AND NOT remote)
-        if bi || !remote {
-            assert!(self.send.insert(id, None).is_none());
-        }
-        // bidirectional OR (unidirectional AND remote)
-        if bi || remote {
-            let recv = self.free_recv.pop();
-            assert!(self.recv.insert(id, recv).is_none());
-        }
+    /// Index the per-direction closed-tracking arrays. `local_bit == 1` when the stream is
+    /// locally-initiated, `0` when remote-initiated.
+    fn initiator_bit(&self, id: StreamId) -> usize {
+        usize::from(id.initiator() == self.side)
+    }
+
+    pub(super) fn send_closed(&self, id: StreamId) -> &ArrayRangeSet {
+        &self.send_closed[self.initiator_bit(id)][id.dir() as usize]
+    }
+
+    fn send_closed_mut(&mut self, id: StreamId) -> &mut ArrayRangeSet {
+        let b = self.initiator_bit(id);
+        &mut self.send_closed[b][id.dir() as usize]
+    }
+
+    pub(super) fn recv_closed(&self, id: StreamId) -> &ArrayRangeSet {
+        &self.recv_closed[self.initiator_bit(id)][id.dir() as usize]
+    }
+
+    fn recv_closed_mut(&mut self, id: StreamId) -> &mut ArrayRangeSet {
+        let b = self.initiator_bit(id);
+        &mut self.recv_closed[b][id.dir() as usize]
     }
 
     /// Adds credits to the connection flow control window
@@ -907,6 +925,16 @@ impl StreamsState {
 
     /// Update counters for removal of a stream
     pub(super) fn stream_freed(&mut self, id: StreamId, half: StreamHalf) {
+        // Record which half was freed so that future lookups for this id correctly return
+        // "closed" rather than spuriously materializing fresh state.
+        match half {
+            StreamHalf::Send => {
+                self.send_closed_mut(id).insert_one(id.index());
+            }
+            StreamHalf::Recv => {
+                self.recv_closed_mut(id).insert_one(id.index());
+            }
+        }
         if id.initiator() != self.side {
             let fully_free = id.dir() == Dir::Uni
                 || match half {
@@ -940,25 +968,60 @@ impl StreamsState {
     }
 }
 
+/// Look up or lazily materialize the send-side state for the given entry.
+///
+/// Returns `None` if the stream's send side has been previously closed. Returns `Some`
+/// otherwise, materializing fresh `Send` state on a vacant entry. Implemented as a free
+/// function (not a method on `StreamsState`) so callers retain field-level borrows on
+/// `self.state.*` separate from the `self.state.send` borrow returned here.
 #[inline]
 pub(super) fn get_or_insert_send(
+    entry: hash_map::Entry<'_, StreamId, Box<Send>>,
     max_data: VarInt,
-) -> impl Fn(&mut Option<Box<Send>>) -> &mut Box<Send> {
-    move |opt| opt.get_or_insert_with(|| Send::new(max_data))
+    closed: bool,
+) -> Option<&mut Box<Send>> {
+    match entry {
+        hash_map::Entry::Occupied(o) => Some(o.into_mut()),
+        hash_map::Entry::Vacant(v) => {
+            if closed {
+                None
+            } else {
+                Some(v.insert(Send::new(max_data)))
+            }
+        }
+    }
 }
 
+/// Look up or lazily materialize the recv-side state for the given entry.
+///
+/// Returns `None` if the stream's recv side has been previously closed. Returns `Some`
+/// otherwise, materializing fresh `Recv` state on a vacant entry (recycling a previously
+/// freed `Recv` from `free_recv` when available).
 #[inline]
-pub(super) fn get_or_insert_recv(
+pub(super) fn get_or_insert_recv<'a>(
+    entry: hash_map::Entry<'a, StreamId, StreamRecv>,
     initial_max_data: u64,
-) -> impl FnMut(&mut Option<StreamRecv>) -> &mut Recv {
-    move |opt| {
-        *opt = opt.take().map(|s| match s {
-            StreamRecv::Free(recv) => StreamRecv::Open(recv),
-            s => s,
-        });
-        opt.get_or_insert_with(|| StreamRecv::Open(Recv::new(initial_max_data)))
-            .as_open_recv_mut()
-            .unwrap()
+    closed: bool,
+    free_recv: &mut Vec<StreamRecv>,
+) -> Option<&'a mut Recv> {
+    match entry {
+        hash_map::Entry::Occupied(o) => Some(
+            o.into_mut()
+                .as_open_recv_mut()
+                .expect("recv map only holds Open variants under lazy population"),
+        ),
+        hash_map::Entry::Vacant(v) => {
+            if closed {
+                None
+            } else {
+                let fresh = match free_recv.pop() {
+                    Some(StreamRecv::Free(r)) => StreamRecv::Open(r),
+                    Some(s) => s,
+                    None => StreamRecv::Open(Recv::new(initial_max_data)),
+                };
+                Some(v.insert(fresh).as_open_recv_mut().unwrap())
+            }
+        }
     }
 }
 
@@ -1850,9 +1913,14 @@ mod tests {
         for _ in 0..2 {
             client.set_max_concurrent(Dir::Uni, 200u32.into());
             client.set_max_concurrent(Dir::Bi, 201u32.into());
-            assert_eq!(client.recv.len(), 200 + 201);
+            // Under the lazy-population model no recv state exists until a frame for the stream
+            // arrives; the allocated ID space is tracked by `max_remote` / `allocated_remote_count`
+            // rather than by preallocated `None` map entries.
+            assert_eq!(client.recv.len(), 0);
             assert_eq!(client.max_remote[Dir::Uni as usize], 200);
             assert_eq!(client.max_remote[Dir::Bi as usize], 201);
+            assert_eq!(client.allocated_remote_count[Dir::Uni as usize], 200);
+            assert_eq!(client.allocated_remote_count[Dir::Bi as usize], 201);
         }
     }
 
