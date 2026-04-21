@@ -17,11 +17,22 @@ pub(crate) enum ConnectionEventInner {
 }
 
 /// Variant of [`ConnectionEventInner`].
+///
+/// The "heavy" payload fields (`first_decode`, `remaining`) live behind a
+/// `Box` so that moving this struct through channels, batches, and `Vec`s on
+/// the recv path is pointer-sized rather than ~230 bytes. This keeps per-
+/// packet memcpy traffic low on the hot ingress path.
 #[derive(Debug)]
 pub(crate) struct DatagramConnectionEvent {
     pub(crate) now: Instant,
     pub(crate) remote: SocketAddr,
     pub(crate) ecn: Option<EcnCodepoint>,
+    pub(crate) payload: Box<DatagramPayload>,
+}
+
+/// Boxed portion of [`DatagramConnectionEvent`].
+#[derive(Debug)]
+pub(crate) struct DatagramPayload {
     pub(crate) first_decode: PartialDecode,
     pub(crate) remaining: Option<BytesMut>,
 }

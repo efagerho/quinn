@@ -31,8 +31,8 @@ use crate::{
     },
     range_set::ArrayRangeSet,
     shared::{
-        ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
-        EndpointEvent, EndpointEventInner,
+        ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent,
+        DatagramPayload, EcnCodepoint, EndpointEvent, EndpointEventInner,
     },
     token::{ResetToken, Token, TokenPayload},
     transport_parameters::TransportParameters,
@@ -1097,9 +1097,12 @@ impl Connection {
                 now,
                 remote,
                 ecn,
-                first_decode,
-                remaining,
+                payload,
             }) => {
+                let DatagramPayload {
+                    first_decode,
+                    remaining,
+                } = *payload;
                 // If this packet could initiate a migration and we're a client or a server that
                 // forbids migration, drop the datagram. This could be relaxed to heuristically
                 // permit NAT-rebinding-like migration.
@@ -3614,14 +3617,14 @@ impl Connection {
     /// Decodes a packet, returning its decrypted payload, so it can be inspected in tests
     #[cfg(test)]
     pub(crate) fn decode_packet(&self, event: &ConnectionEvent) -> Option<Vec<u8>> {
-        let ConnectionEventInner::Datagram(DatagramConnectionEvent {
-            first_decode,
-            remaining,
-            ..
-        }) = &event.0
+        let ConnectionEventInner::Datagram(DatagramConnectionEvent { payload, .. }) = &event.0
         else {
             return None;
         };
+        let DatagramPayload {
+            first_decode,
+            remaining,
+        } = &**payload;
 
         if remaining.is_some() {
             panic!("Packets should never be coalesced in tests");

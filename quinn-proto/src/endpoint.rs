@@ -28,8 +28,8 @@ use crate::{
         PacketNumber, PartialDecode, ProtectedInitialHeader,
     },
     shared::{
-        ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
-        EndpointEvent, EndpointEventInner, IssuedCid,
+        ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent,
+        DatagramPayload, EcnCodepoint, EndpointEvent, EndpointEventInner, IssuedCid,
     },
     token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload},
     transport_parameters::{PreferredAddress, TransportParameters},
@@ -192,8 +192,10 @@ impl Endpoint {
                 now,
                 remote,
                 ecn,
-                first_decode,
-                remaining,
+                payload: Box::new(DatagramPayload {
+                    first_decode,
+                    remaining,
+                }),
             },
             Err(PacketDecodeError::UnsupportedVersion {
                 src_cid,
@@ -235,9 +237,9 @@ impl Endpoint {
         };
 
         let addresses = FourTuple { remote, local_ip };
-        let dst_cid = event.first_decode.dst_cid();
+        let dst_cid = event.payload.first_decode.dst_cid();
 
-        if let Some(route_to) = self.index.get(&addresses, &event.first_decode) {
+        if let Some(route_to) = self.index.get(&addresses, &event.payload.first_decode) {
             // Handle packet on existing connection
             match route_to {
                 RouteDatagramTo::Incoming(pending_idx)
@@ -265,17 +267,17 @@ impl Endpoint {
                     ConnectionEvent(ConnectionEventInner::Datagram(event)),
                 )),
             }
-        } else if event.first_decode.initial_header().is_some() {
+        } else if event.payload.first_decode.initial_header().is_some() {
             // Potentially create a new connection
 
             self.handle_first_packet(datagram_len, event, addresses, buf)
-        } else if event.first_decode.has_long_header() {
+        } else if event.payload.first_decode.has_long_header() {
             debug!(
                 "ignoring non-initial packet for unknown connection {}",
                 dst_cid
             );
             None
-        } else if !event.first_decode.is_initial()
+        } else if !event.payload.first_decode.is_initial()
             && self.local_cid_generator.validate(dst_cid).is_err()
         {
             debug!("dropping packet with invalid CID");
@@ -454,13 +456,23 @@ impl Endpoint {
         addresses: FourTuple,
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
-        let dst_cid = event.first_decode.dst_cid();
-        let header = event.first_decode.initial_header().unwrap();
+        let DatagramConnectionEvent {
+            now,
+            ecn,
+            payload,
+            ..
+        } = event;
+        let DatagramPayload {
+            first_decode,
+            remaining,
+        } = *payload;
+        let dst_cid = first_decode.dst_cid();
+        let header = first_decode.initial_header().unwrap();
 
         let Some(server_config) = &self.server_config else {
             debug!("packet for unrecognized connection {}", dst_cid);
             return self
-                .stateless_reset(event.now, datagram_len, addresses, dst_cid, buf)
+                .stateless_reset(now, datagram_len, addresses, dst_cid, buf)
                 .map(DatagramEvent::Response);
         };
 
@@ -493,7 +505,7 @@ impl Endpoint {
             )));
         }
 
-        let packet = match event.first_decode.finish(Some(&*crypto.header.remote)) {
+        let packet = match first_decode.finish(Some(&*crypto.header.remote)) {
             Ok(packet) => packet,
             Err(e) => {
                 trace!("unable to decode initial packet: {}", e);
@@ -532,15 +544,15 @@ impl Endpoint {
             .insert_initial_incoming(header.dst_cid, incoming_idx);
 
         Some(DatagramEvent::NewConnection(Incoming {
-            received_at: event.now,
+            received_at: now,
             addresses,
-            ecn: event.ecn,
+            ecn,
             packet: InitialPacket {
                 header,
                 header_data: packet.header_data,
                 payload: packet.payload,
             },
-            rest: event.remaining,
+            rest: remaining,
             crypto,
             token,
             incoming_idx,
