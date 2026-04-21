@@ -836,6 +836,17 @@ struct RecvState {
     connections: ConnectionSet,
     recv_buf: Box<[u8]>,
     recv_limiter: WorkLimiter,
+    /// Scratch buffer reused across `poll_socket` iterations when the endpoint
+    /// needs to synthesise a response datagram (Version Negotiation, Retry,
+    /// Stateless Reset, handshake refuse, the very first Initial ACK, ...).
+    ///
+    /// Hoisted out of the inner `while !data.is_empty()` loop so that
+    /// handshake/response-heavy periods don't repeatedly allocate/free a
+    /// ~1200 B `Vec` per QUIC packet. `Vec::clear()` on `Vec<u8>` compiles
+    /// to a single `len = 0` store; capacity is retained, so steady-state
+    /// traffic sees zero allocator traffic from this field after the very
+    /// first response in the endpoint's lifetime.
+    response_buffer: Vec<u8>,
 }
 
 impl RecvState {
@@ -859,6 +870,7 @@ impl RecvState {
             incoming: VecDeque::new(),
             recv_buf: recv_buf.into(),
             recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
+            response_buffer: Vec::new(),
         }
     }
 
@@ -892,22 +904,27 @@ impl RecvState {
                         let mut data: BytesMut = buf[0..meta.len].into();
                         while !data.is_empty() {
                             let buf = data.split_to(meta.stride.min(data.len()));
-                            let mut response_buffer = Vec::new();
+                            // Reuse the hoisted response buffer across iterations.
+                            // Steady-state traffic is almost entirely
+                            // `DatagramEvent::ConnectionEvent(...)`, which never
+                            // writes to `response_buffer`, so in the hot path this
+                            // is just a single `len = 0` store and no heap work.
+                            self.response_buffer.clear();
                             match endpoint.handle(
                                 now,
                                 meta.addr,
                                 meta.dst_ip,
                                 meta.ecn.map(proto_ecn),
                                 buf,
-                                &mut response_buffer,
+                                &mut self.response_buffer,
                             ) {
                                 Some(DatagramEvent::NewConnection(incoming)) => {
                                     if self.connections.close.is_none() {
                                         self.incoming.push_back(incoming);
                                     } else {
                                         let transmit =
-                                            endpoint.refuse(incoming, &mut response_buffer);
-                                        respond(transmit, &response_buffer, sender);
+                                            endpoint.refuse(incoming, &mut self.response_buffer);
+                                        respond(transmit, &self.response_buffer, sender);
                                     }
                                 }
                                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
@@ -921,7 +938,7 @@ impl RecvState {
                                         .send(ConnectionEvent::Proto(event));
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
-                                    respond(transmit, &response_buffer, sender);
+                                    respond(transmit, &self.response_buffer, sender);
                                 }
                                 None => {}
                             }
