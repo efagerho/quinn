@@ -1115,6 +1115,16 @@ impl State {
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
                     self.inner.handle_event(event);
                 }
+                Poll::Ready(Some(ConnectionEvent::Datagrams(batch))) => {
+                    // Produced by the endpoint's recv loop when several consecutive
+                    // datagrams in one recv iteration route to this connection; unwrap
+                    // the run and feed the underlying state machine one by one to keep
+                    // `proto::Connection::handle_event` unchanged.
+                    for dcev in batch {
+                        self.inner
+                            .handle_event(proto::ConnectionEvent::from_datagram(dcev));
+                    }
+                }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
                     self.close(error_code, reason, shared);
                 }

@@ -1927,6 +1927,7 @@ dependencies = [
  "rcgen",
  "rustc-hash",
  "rustls",
+ "smallvec",
  "smol",
  "socket2",
  "thiserror 2.0.18",
