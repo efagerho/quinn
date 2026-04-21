@@ -191,12 +191,170 @@ impl ArrayRangeSet {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn min(&self) -> Option<u64> {
+    pub(crate) fn min(&self) -> Option<u64> {
         self.iter().next().map(|x| x.start)
     }
 
     pub(crate) fn max(&self) -> Option<u64> {
         self.iter().next_back().map(|x| x.end - 1)
+    }
+
+    /// Insert `range` into the set, returning the intersection(s) of the pre-existing ranges
+    /// with `range` (in ascending order).
+    ///
+    /// After the returned iterator is dropped the set contains a single merged range covering
+    /// `range` together with all pre-existing ranges that overlapped or abutted it.
+    pub(crate) fn replace(&mut self, range: Range<u64>) -> Replace {
+        let mut intersections: TinyVec<[Range<u64>; ARRAY_RANGE_SET_INLINE_CAPACITY]> =
+            TinyVec::new();
+        if range.is_empty() {
+            return Replace {
+                iter: intersections.into_iter(),
+            };
+        }
+
+        let mut merged_start = range.start;
+        let mut merged_end = range.end;
+
+        let mut idx = 0;
+        while idx < self.0.len() {
+            let curr = self.0[idx].clone();
+            if curr.end < range.start {
+                // Fully before new range, and not abutting
+                idx += 1;
+                continue;
+            }
+            if curr.start > range.end {
+                // Fully after new range, and not abutting
+                break;
+            }
+            // Overlap or abut: merge
+            let overlap_start = curr.start.max(range.start);
+            let overlap_end = curr.end.min(range.end);
+            if overlap_start < overlap_end {
+                intersections.push(overlap_start..overlap_end);
+            }
+            merged_start = merged_start.min(curr.start);
+            merged_end = merged_end.max(curr.end);
+            self.0.remove(idx);
+        }
+
+        // Find insertion point for merged range (first range whose start > merged_end, which
+        // cannot exist by construction since we merged all such ranges) — just scan for where
+        // the prior range's end is < merged_start.
+        let mut insert_idx = 0;
+        while insert_idx < self.0.len() && self.0[insert_idx].end < merged_start {
+            insert_idx += 1;
+        }
+        self.0.insert(insert_idx, merged_start..merged_end);
+
+        Replace {
+            iter: intersections.into_iter(),
+        }
+    }
+}
+
+/// Iterator returned by [`ArrayRangeSet::replace`]
+pub(crate) struct Replace {
+    iter: tinyvec::TinyVecIterator<[Range<u64>; ARRAY_RANGE_SET_INLINE_CAPACITY]>,
+}
+
+impl Iterator for Replace {
+    type Item = Range<u64>;
+    fn next(&mut self) -> Option<Range<u64>> {
+        self.iter.next()
+    }
+}
+
+/// Tests that complement the `common_set_tests!` coverage in `range_set/tests.rs`.
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::single_range_in_vec_init)]
+    use super::*;
+
+    #[test]
+    fn replace_contained() {
+        let mut set = ArrayRangeSet::new();
+        set.insert(2..4);
+        assert_eq!(set.replace(1..5).collect::<Vec<_>>(), &[2..4]);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.pop_min().unwrap(), 1..5);
+    }
+
+    #[test]
+    fn replace_contains() {
+        let mut set = ArrayRangeSet::new();
+        set.insert(1..5);
+        assert_eq!(set.replace(2..4).collect::<Vec<_>>(), &[2..4]);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.pop_min().unwrap(), 1..5);
+    }
+
+    #[test]
+    fn replace_pred() {
+        let mut set = ArrayRangeSet::new();
+        set.insert(2..4);
+        assert_eq!(set.replace(3..5).collect::<Vec<_>>(), &[3..4]);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.pop_min().unwrap(), 2..5);
+    }
+
+    #[test]
+    fn replace_succ() {
+        let mut set = ArrayRangeSet::new();
+        set.insert(2..4);
+        assert_eq!(set.replace(1..3).collect::<Vec<_>>(), &[2..3]);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.pop_min().unwrap(), 1..4);
+    }
+
+    #[test]
+    fn replace_exact_pred() {
+        let mut set = ArrayRangeSet::new();
+        set.insert(2..4);
+        assert_eq!(set.replace(4..6).collect::<Vec<_>>(), &[] as &[Range<u64>]);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.pop_min().unwrap(), 2..6);
+    }
+
+    #[test]
+    fn replace_exact_succ() {
+        let mut set = ArrayRangeSet::new();
+        set.insert(2..4);
+        assert_eq!(set.replace(0..2).collect::<Vec<_>>(), &[] as &[Range<u64>]);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.pop_min().unwrap(), 0..4);
+    }
+
+    #[test]
+    fn replace_spans_multiple() {
+        let mut set = ArrayRangeSet::new();
+        set.insert(1..3);
+        set.insert(5..7);
+        set.insert(9..11);
+        assert_eq!(
+            set.replace(2..10).collect::<Vec<_>>(),
+            &[2..3, 5..7, 9..10]
+        );
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.pop_min().unwrap(), 1..11);
+    }
+
+    #[test]
+    fn replace_empty_range_is_noop() {
+        let mut set = ArrayRangeSet::new();
+        set.insert(1..3);
+        assert_eq!(set.replace(2..2).collect::<Vec<_>>(), &[] as &[Range<u64>]);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.pop_min().unwrap(), 1..3);
+    }
+
+    #[test]
+    fn replace_no_overlap() {
+        let mut set = ArrayRangeSet::new();
+        set.insert(1..3);
+        set.insert(10..12);
+        assert_eq!(set.replace(5..7).collect::<Vec<_>>(), &[] as &[Range<u64>]);
+        assert_eq!(set.len(), 3);
     }
 }
