@@ -1006,20 +1006,33 @@ type PendingBatch = SmallVec<[DatagramConnectionEvent; 8]>;
 /// non-`ConnectionEvent` variant). Preserves FIFO ordering of events to a given
 /// connection: nothing else can be sent to `handle` between the last `push` into the
 /// batch and this flush.
+///
+/// Size-1 runs are emitted as a plain `ConnectionEvent::Proto`, reproducing the
+/// pre-batching fast path exactly: no `Vec` allocation, no extra consumer wakeup,
+/// no round trip through the `Datagrams` variant. Only runs of length >= 2 pay for
+/// a one-off heap allocation, at which point the amortization of N-1 channel-node
+/// allocations and wakeups against one `Vec` allocation is easily worthwhile.
 fn flush_pending_batch(
     pending: &mut Option<(ConnectionHandle, PendingBatch)>,
     senders: &mut FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
 ) {
-    if let Some((handle, batch)) = pending.take() {
-        if batch.is_empty() {
-            return;
-        }
-        if let Some(tx) = senders.get_mut(&handle) {
-            // Dropped connections that haven't been cleaned up yet will fail here; ignore,
-            // matching the pre-batching behaviour of the single-send path.
-            let _ = tx.send(ConnectionEvent::Datagrams(batch));
-        }
+    let Some((handle, mut batch)) = pending.take() else {
+        return;
+    };
+    if batch.is_empty() {
+        return;
     }
+    let Some(tx) = senders.get_mut(&handle) else {
+        // Dropped connections that haven't been cleaned up yet; drop the batch, matching
+        // the pre-batching behaviour of the single-send path.
+        return;
+    };
+    let event = if batch.len() == 1 {
+        ConnectionEvent::Proto(proto::ConnectionEvent::from_datagram(batch.remove(0)))
+    } else {
+        ConnectionEvent::Datagrams(batch.into_vec())
+    };
+    let _ = tx.send(event);
 }
 
 /// Append a `DatagramConnectionEvent` to the pending run, flushing first if the incoming

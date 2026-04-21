@@ -100,14 +100,30 @@ enum ConnectionEvent {
     Proto(proto::ConnectionEvent),
     /// Coalesced batch of same-connection datagrams produced by the endpoint's recv loop.
     ///
-    /// Emitted by `RecvState::poll_socket` when multiple consecutive datagrams in one recv
-    /// iteration route to the same `ConnectionHandle`. Sending once per run instead of once
-    /// per datagram amortizes the `mpsc::UnboundedSender::send` node allocation and the
-    /// queue-tail CAS over the whole run, and reduces consumer wakeups. The inline storage
-    /// keeps small runs (the common steady-state case) off the heap entirely.
-    Datagrams(smallvec::SmallVec<[proto::DatagramConnectionEvent; 8]>),
+    /// Emitted by `RecvState::poll_socket` when two or more consecutive datagrams in one
+    /// recv iteration route to the same `ConnectionHandle`. Sending once per run instead
+    /// of once per datagram amortizes the `mpsc::UnboundedSender::send` node allocation
+    /// and the queue-tail CAS over the whole run, and reduces consumer wakeups.
+    ///
+    /// The payload is a heap-allocated `Vec` rather than an inline `SmallVec`. Inlining
+    /// the full batch would grow the variant body by the full `[DatagramConnectionEvent; N]`
+    /// footprint, which in turn grows `ConnectionEvent` (max-variant sized) by the same
+    /// amount, and every mpsc queue node carries that footprint regardless of which
+    /// variant is active. For workloads where most runs are length 1 (many interleaved
+    /// connections) that inflation is pure coherence-traffic overhead; the batching-side
+    /// emits `Proto` directly for single-element runs and only allocates when it has a
+    /// genuine amortization opportunity.
+    Datagrams(Vec<proto::DatagramConnectionEvent>),
     Rebind(Pin<Box<dyn UdpSender>>),
 }
+
+// Guard against variant bloat: the mpsc queue nodes that carry `ConnectionEvent` are
+// sized to the max variant, so every datagram send and every `poll_recv` read moves
+// `size_of::<ConnectionEvent>()` bytes. Keep it close to `Proto`'s footprint so the
+// per-datagram fast path stays cache-friendly.
+const _: () = {
+    assert!(std::mem::size_of::<ConnectionEvent>() <= 256);
+};
 
 fn udp_transmit<'a>(t: &proto::Transmit, buffer: &'a [u8]) -> udp::Transmit<'a> {
     udp::Transmit {

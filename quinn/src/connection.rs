@@ -1116,10 +1116,12 @@ impl State {
                     self.inner.handle_event(event);
                 }
                 Poll::Ready(Some(ConnectionEvent::Datagrams(batch))) => {
-                    // Produced by the endpoint's recv loop when several consecutive
-                    // datagrams in one recv iteration route to this connection; unwrap
-                    // the run and feed the underlying state machine one by one to keep
-                    // `proto::Connection::handle_event` unchanged.
+                    // Produced by the endpoint's recv loop when two or more consecutive
+                    // datagrams in one recv iteration route to this connection. Size-1
+                    // runs are emitted as `Proto` directly, so reaching this arm always
+                    // means `batch.len() >= 2`. Unwrap the run and feed the underlying
+                    // state machine one by one to keep `proto::Connection::handle_event`
+                    // unchanged.
                     for dcev in batch {
                         self.inner
                             .handle_event(proto::ConnectionEvent::from_datagram(dcev));
