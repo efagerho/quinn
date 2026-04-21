@@ -1030,7 +1030,15 @@ impl State {
             error: None,
             sender,
             runtime,
-            send_buffer: Vec::new(),
+            // Pre-size once at construction: `poll_transmit` itself will reserve
+            // `max_datagrams * segment_size` on the first packet of each GSO batch
+            // (see `quinn_proto::Connection::poll_transmit`), so starting from an
+            // empty `Vec` forces a short sequence of `RawVec::grow_amortized` calls
+            // on every connection's very first transmit. Sizing up-front to the
+            // maximum a single `drive_transmit` iteration will ever need
+            // (`MAX_TRANSMIT_SEGMENTS * typical MTU`) costs ~15 KiB per connection
+            // but removes those grow steps from the hot path entirely.
+            send_buffer: Vec::with_capacity(INITIAL_SEND_BUFFER_CAPACITY),
             buffered_transmit: None,
         }
     }
@@ -1049,8 +1057,17 @@ impl State {
             let t = match self.buffered_transmit.take() {
                 Some(t) => t,
                 None => {
+                    // `clear()` on `Vec<u8>` compiles down to a single `len = 0`
+                    // store (no drops to run); the capacity reserved at
+                    // `State::new` time carries across iterations, and
+                    // `proto::Connection::poll_transmit` will grow the buffer to
+                    // `max_datagrams * segment_size` itself on the first packet
+                    // of a GSO batch if the pre-sized capacity ever turns out
+                    // insufficient (e.g. after a path-MTU increase). The
+                    // per-iter `reserve(current_mtu())` the old code had was a
+                    // stale hint: it under-sized for multi-segment GSO batches
+                    // and became a pure no-op once the buffer had grown once.
                     self.send_buffer.clear();
-                    self.send_buffer.reserve(self.inner.current_mtu() as usize);
                     match self
                         .inner
                         .poll_transmit(now, max_datagrams, &mut self.send_buffer)
@@ -1361,3 +1378,13 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
+
+/// Capacity the per-connection `send_buffer` is pre-allocated with at
+/// construction time.
+///
+/// Chosen as `MAX_TRANSMIT_SEGMENTS * 1500` so that a single `drive_transmit`
+/// iteration on a typical Ethernet/loopback MTU does not trigger any
+/// `RawVec::grow_amortized` calls. `quinn-proto::Connection::poll_transmit`
+/// still handles larger-than-expected path MTUs by growing the buffer on
+/// demand, so this is purely a steady-state fast-path optimization.
+const INITIAL_SEND_BUFFER_CAPACITY: usize = MAX_TRANSMIT_SEGMENTS * 1500;
