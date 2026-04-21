@@ -468,6 +468,16 @@ impl Connection {
         let mut datagram_start = 0;
         let mut segment_size = usize::from(self.path.current_mtu());
 
+        // `tag_len` for `SpaceId::Data` is stable throughout `poll_transmit` (once 1-RTT or
+        // 0-RTT keys are installed they don't change), so compute it once here and reuse
+        // inside the hot outer loop instead of re-resolving the `Box<dyn PacketKey>` each
+        // iteration.
+        let tag_len_data = self.spaces[SpaceId::Data]
+            .crypto
+            .as_ref()
+            .map(|c| c.packet.local.tag_len())
+            .or_else(|| self.zero_rtt_crypto.as_ref().map(|x| x.packet.tag_len()));
+
         if let Some(challenge) = self.send_path_challenge(now, buf) {
             return Some(challenge);
         }
@@ -563,12 +573,12 @@ impl Connection {
                 buf.len()
             };
 
-            let tag_len = if let Some(ref crypto) = self.spaces[space_id].crypto {
-                crypto.packet.local.tag_len()
-            } else if space_id == SpaceId::Data {
-                self.zero_rtt_crypto.as_ref().expect(
+            let tag_len = if space_id == SpaceId::Data {
+                tag_len_data.expect(
                     "sending packets in the application data space requires known 0-RTT or 1-RTT keys",
-                ).packet.tag_len()
+                )
+            } else if let Some(ref crypto) = self.spaces[space_id].crypto {
+                crypto.packet.local.tag_len()
             } else {
                 unreachable!("tried to send {:?} packet without keys", space_id)
             };
