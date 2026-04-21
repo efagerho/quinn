@@ -555,12 +555,19 @@ impl Connection {
                 continue;
             }
 
-            let mut ack_eliciting = !self.spaces[space_id].pending.is_empty(&self.streams)
-                || self.spaces[space_id].ping_pending
-                || self.spaces[space_id].immediate_ack_pending;
-            if space_id == SpaceId::Data {
-                ack_eliciting |= self.can_send_1rtt(frame_space_1rtt);
-            }
+            // `space_can_send` already computed `can_send.other = !pending.is_empty ||
+            // ping_pending || immediate_ack_pending` (plus `can_send_1rtt` for the Data
+            // space), which is identical to the `ack_eliciting` formula used previously.
+            // Reuse that result to avoid re-reading the pending flags and re-running
+            // `can_send_1rtt` on the hot path.
+            debug_assert_eq!(
+                can_send.other,
+                !self.spaces[space_id].pending.is_empty(&self.streams)
+                    || self.spaces[space_id].ping_pending
+                    || self.spaces[space_id].immediate_ack_pending
+                    || (space_id == SpaceId::Data && self.can_send_1rtt(frame_space_1rtt)),
+            );
+            let ack_eliciting = can_send.other;
 
             pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
 
