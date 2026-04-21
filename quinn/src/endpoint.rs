@@ -28,10 +28,11 @@ use crate::{
 use bytes::{Bytes, BytesMut};
 use pin_project_lite::pin_project;
 use proto::{
-    self as proto, ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent,
-    EndpointEvent, ServerConfig,
+    self as proto, ClientConfig, ConnectError, ConnectionError, ConnectionHandle,
+    DatagramConnectionEvent, DatagramEvent, EndpointEvent, ServerConfig,
 };
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 #[cfg(all(
     not(wasm_browser),
     any(feature = "runtime-tokio", feature = "runtime-smol"),
@@ -884,6 +885,12 @@ impl RecvState {
             // exactly BATCH_SIZE times.
             std::array::from_fn(|_| bufs.next().expect("BATCH_SIZE elements"))
         };
+        // Run-length coalescer: accumulate a contiguous run of datagrams routed to the
+        // same `ConnectionHandle` and deliver the run with a single mpsc send. See
+        // `flush_pending_batch` for the invariant that holds at every early-return. The
+        // inline storage on `PendingBatch` keeps short runs (the common steady-state
+        // case) off the heap.
+        let mut pending: Option<(ConnectionHandle, PendingBatch)> = None;
         loop {
             match socket.poll_recv(cx, &mut iovs, &mut metas) {
                 Poll::Ready(Ok(msgs)) => {
@@ -902,6 +909,10 @@ impl RecvState {
                                 &mut response_buffer,
                             ) {
                                 Some(DatagramEvent::NewConnection(incoming)) => {
+                                    flush_pending_batch(
+                                        &mut pending,
+                                        &mut self.connections.senders,
+                                    );
                                     if self.connections.close.is_none() {
                                         self.incoming.push_back(incoming);
                                     } else {
@@ -913,14 +924,38 @@ impl RecvState {
                                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                                     // Ignoring errors from dropped connections that haven't yet been cleaned up
                                     received_connection_packet = true;
-                                    let _ = self
-                                        .connections
-                                        .senders
-                                        .get_mut(&handle)
-                                        .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                    match event.into_datagram() {
+                                        Ok(dcev) => {
+                                            push_to_pending_batch(
+                                                &mut pending,
+                                                &mut self.connections.senders,
+                                                handle,
+                                                dcev,
+                                            );
+                                        }
+                                        Err(other) => {
+                                            // Non-datagram events are not produced by
+                                            // `Endpoint::handle` today, but stay robust if that
+                                            // ever changes: flush the batch, then send the
+                                            // event by itself to preserve FIFO ordering.
+                                            flush_pending_batch(
+                                                &mut pending,
+                                                &mut self.connections.senders,
+                                            );
+                                            let _ = self
+                                                .connections
+                                                .senders
+                                                .get_mut(&handle)
+                                                .unwrap()
+                                                .send(ConnectionEvent::Proto(other));
+                                        }
+                                    }
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
+                                    flush_pending_batch(
+                                        &mut pending,
+                                        &mut self.connections.senders,
+                                    );
                                     respond(transmit, &response_buffer, sender);
                                 }
                                 None => {}
@@ -929,6 +964,7 @@ impl RecvState {
                     }
                 }
                 Poll::Pending => {
+                    flush_pending_batch(&mut pending, &mut self.connections.senders);
                     return Ok(PollProgress {
                         received_connection_packet,
                         keep_going: false,
@@ -940,15 +976,67 @@ impl RecvState {
                     continue;
                 }
                 Poll::Ready(Err(e)) => {
+                    flush_pending_batch(&mut pending, &mut self.connections.senders);
                     return Err(e);
                 }
             }
             if !self.recv_limiter.allow_work(|| runtime.now()) {
+                flush_pending_batch(&mut pending, &mut self.connections.senders);
                 return Ok(PollProgress {
                     received_connection_packet,
                     keep_going: true,
                 });
             }
+        }
+    }
+}
+
+/// Inline capacity of the per-run coalescing buffer.
+///
+/// Runs of this size or smaller stay on the stack; longer runs spill to heap exactly once
+/// (SmallVec doubles on grow from there). Eight slots comfortably cover the bursty
+/// same-connection case typical of QUIC servers: one GSO recvmmsg message carrying a
+/// train of short-header packets from the same peer.
+type PendingBatch = SmallVec<[DatagramConnectionEvent; 8]>;
+
+/// Flush any pending coalesced datagram run to its connection actor.
+///
+/// Called on every exit from `poll_socket` and on every transition out of a
+/// `DatagramEvent::ConnectionEvent` run (different handle, non-datagram event, or
+/// non-`ConnectionEvent` variant). Preserves FIFO ordering of events to a given
+/// connection: nothing else can be sent to `handle` between the last `push` into the
+/// batch and this flush.
+fn flush_pending_batch(
+    pending: &mut Option<(ConnectionHandle, PendingBatch)>,
+    senders: &mut FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
+) {
+    if let Some((handle, batch)) = pending.take() {
+        if batch.is_empty() {
+            return;
+        }
+        if let Some(tx) = senders.get_mut(&handle) {
+            // Dropped connections that haven't been cleaned up yet will fail here; ignore,
+            // matching the pre-batching behaviour of the single-send path.
+            let _ = tx.send(ConnectionEvent::Datagrams(batch));
+        }
+    }
+}
+
+/// Append a `DatagramConnectionEvent` to the pending run, flushing first if the incoming
+/// `handle` differs from the one currently in-flight.
+fn push_to_pending_batch(
+    pending: &mut Option<(ConnectionHandle, PendingBatch)>,
+    senders: &mut FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
+    handle: ConnectionHandle,
+    event: DatagramConnectionEvent,
+) {
+    match pending {
+        Some((current, batch)) if *current == handle => batch.push(event),
+        _ => {
+            flush_pending_batch(pending, senders);
+            let mut batch = PendingBatch::new();
+            batch.push(event);
+            *pending = Some((handle, batch));
         }
     }
 }

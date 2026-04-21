@@ -8,6 +8,24 @@ use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDe
 #[derive(Debug)]
 pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 
+impl ConnectionEvent {
+    /// Wrap a datagram-arrival event for delivery to a `Connection`.
+    pub fn from_datagram(d: DatagramConnectionEvent) -> Self {
+        Self(ConnectionEventInner::Datagram(d))
+    }
+
+    /// If this event carries a received datagram, extract it; otherwise return the event unchanged.
+    ///
+    /// Used by batched-send paths in the runtime crate to coalesce runs of same-connection
+    /// datagrams into a single MPSC send without having to peek at the private inner enum.
+    pub fn into_datagram(self) -> Result<DatagramConnectionEvent, Self> {
+        match self.0 {
+            ConnectionEventInner::Datagram(d) => Ok(d),
+            other => Err(Self(other)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ConnectionEventInner {
     /// A datagram has been received for the Connection
@@ -23,7 +41,7 @@ pub(crate) enum ConnectionEventInner {
 /// the recv path is pointer-sized rather than ~230 bytes. This keeps per-
 /// packet memcpy traffic low on the hot ingress path.
 #[derive(Debug)]
-pub(crate) struct DatagramConnectionEvent {
+pub struct DatagramConnectionEvent {
     pub(crate) now: Instant,
     pub(crate) remote: SocketAddr,
     pub(crate) ecn: Option<EcnCodepoint>,

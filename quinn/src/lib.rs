@@ -98,6 +98,14 @@ enum ConnectionEvent {
         reason: bytes::Bytes,
     },
     Proto(proto::ConnectionEvent),
+    /// Coalesced batch of same-connection datagrams produced by the endpoint's recv loop.
+    ///
+    /// Emitted by `RecvState::poll_socket` when multiple consecutive datagrams in one recv
+    /// iteration route to the same `ConnectionHandle`. Sending once per run instead of once
+    /// per datagram amortizes the `mpsc::UnboundedSender::send` node allocation and the
+    /// queue-tail CAS over the whole run, and reduces consumer wakeups. The inline storage
+    /// keeps small runs (the common steady-state case) off the heap entirely.
+    Datagrams(smallvec::SmallVec<[proto::DatagramConnectionEvent; 8]>),
     Rebind(Pin<Box<dyn UdpSender>>),
 }
 
